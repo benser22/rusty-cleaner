@@ -63,10 +63,22 @@ pub fn move_to_trash(
     findings: &[Finding],
     trash: &dyn TrashOps,
 ) -> (Vec<String>, u64, Vec<MoveResult>) {
+    move_to_trash_with_progress(findings, trash, |_| {})
+}
+
+/// Same as `move_to_trash`, reporting progress after every item: the
+/// callback receives how many items have been moved so far (moved and
+/// failed ones together), so a caller can render a live counter.
+pub fn move_to_trash_with_progress(
+    findings: &[Finding],
+    trash: &dyn TrashOps,
+    mut progress: impl FnMut(usize),
+) -> (Vec<String>, u64, Vec<MoveResult>) {
     let mut moved_paths = Vec::new();
     let mut moved_bytes = 0u64;
     let mut errors = Vec::new();
 
+    let mut processed = 0usize;
     for finding in findings {
         match trash.delete(Path::new(&finding.path)) {
             Ok(()) => {
@@ -79,6 +91,8 @@ pub fn move_to_trash(
                 error: Some(e.to_string()),
             }),
         }
+        processed += 1;
+        progress(processed);
     }
 
     (moved_paths, moved_bytes, errors)
@@ -263,6 +277,22 @@ mod tests {
         let saved = fs::read_to_string(&log_path).unwrap();
         assert!(saved.contains("\"moved_bytes\": 2"));
         assert_eq!(saved.matches("\"status\": \"moved\"").count(), 2);
+    }
+
+    #[test]
+    fn move_to_trash_reports_progress_per_item() {
+        let tmp = TempDir::new().unwrap();
+        let a = tmp.path().join("a");
+        fs::create_dir(&a).unwrap();
+        let findings = vec![finding(&a, Kind::Directory)];
+
+        let mut calls = Vec::new();
+        let (_, _, errors) =
+            move_to_trash_with_progress(&findings, &FakeTrash::default(), |done| {
+                calls.push(done);
+            });
+        assert!(errors.is_empty());
+        assert_eq!(calls, vec![1]);
     }
 
     #[test]

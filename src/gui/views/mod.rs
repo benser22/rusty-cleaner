@@ -151,6 +151,21 @@ fn status_row(app: &mut App, ui: &mut egui::Ui) {
         {
             save_html(&app.findings, &app.warnings);
         }
+        // Reopen the warnings modal without repeating the clean.
+        if !app.busy
+            && !app.warnings.is_empty()
+            && widgets::button98_sized(
+                ui,
+                &format!("Avisos ({})…", app.warnings.len()),
+                egui::vec2(0.0, 20.0),
+                true,
+                theme::WIN_BG,
+                theme::DANGER,
+                theme::BODY_FONT - 1.0,
+            )
+        {
+            app.errors_open = true;
+        }
         // Nested left-to-right scope: everything left of the
         // button, starting at the left margin.
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -161,8 +176,102 @@ fn status_row(app: &mut App, ui: &mut egui::Ui) {
             // truncated label is elided; adding our own here would
             // stack a second tooltip.
             ui.add(egui::Label::new(app.status_line()).truncate());
+            // While a worker runs, the remaining width hosts the
+            // progress bar: marquee during the scan, a per-item
+            // fraction during the clean.
+            if app.busy {
+                ui.add_space(6.0);
+                let remaining = ui.available_width();
+                if remaining > 120.0 {
+                    let fraction = app
+                        .progress
+                        .and_then(|(done, total)| (total > 0).then(|| done as f32 / total as f32));
+                    widgets::progress_bar98(ui, remaining, 16.0, fraction);
+                }
+            }
         });
     });
+}
+/// Modal listing the warnings of the last scan and the per-path
+/// reasons of the last clean, with the frequent causes spelled out.
+/// Auto-opens after a clean with errors; reopenable from the footer.
+pub fn warnings_dialog(app: &mut App, ctx: &egui::Context) {
+    if !app.errors_open {
+        return;
+    }
+    let mut open = true;
+    let mut closed = false;
+
+    egui::Window::new("Avisos")
+        .open(&mut open)
+        .collapsible(false)
+        .title_bar(false)
+        .min_width(520.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::default()
+                .fill(theme::PANEL_BG)
+                .stroke(egui::Stroke::new(
+                    2.0_f32,
+                    egui::Color32::from_rgb(0x40, 0x40, 0x40),
+                ))
+                .inner_margin(10.0),
+        )
+        .show(ctx, |ui| {
+            widgets::title_strip(ui, "Avisos");
+            ui.add_space(8.0);
+
+            if app.warnings.is_empty() {
+                ui.label("No hay avisos registrados.");
+            } else {
+                theme::sunken(ui, theme::SUNKEN_BG, false, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for warning in &app.warnings {
+                                ui.horizontal(|ui| {
+                                    ui.label("•");
+                                    // Truncate alone: egui already shows
+                                    // the full line on hover when elided.
+                                    ui.add(
+                                        egui::Label::new(warning.as_str())
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                });
+                            }
+                        });
+                });
+            }
+            ui.add_space(8.0);
+
+            // The reasons behind a «0 movido(s), N error(es)» outcome.
+            ui.label(egui::RichText::new(
+                "Causas frecuentes:",
+            ).strong());
+            ui.label(
+                "• En uso: un programa tiene abierto el archivo o la carpeta \
+                 (por ejemplo el navegador con su caché). Ciérralo y vuelve a limpiar.",
+            );
+            ui.label(
+                "• Permisos: la ruta necesita privilegios que el proceso no tiene.",
+            );
+            ui.label(
+                "• Cambió mientras limpiábamos: ya no existe, es un enlace o la \
+                 whitelist lo protege (se omite por diseño, no es un fallo).",
+            );
+            ui.add_space(8.0);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button98(ui, "Entendido", egui::vec2(110.0, 24.0), true) {
+                    closed = true;
+                }
+            });
+        });
+
+    closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    app.errors_open = open && !closed;
 }
 
 /// Saves the HTML report wherever the user chooses.

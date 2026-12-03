@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use crate::domain::rule::Category;
 
 /// Detected item kind.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// A regular file.

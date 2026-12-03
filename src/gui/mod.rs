@@ -136,7 +136,7 @@ fn load_icon() -> egui::IconData {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_messages();
+        self.poll_messages(ctx);
         views::titlebar::title_bar(self, ctx);
         views::tabs(self, ctx);
         match self.tab {
@@ -145,6 +145,7 @@ impl eframe::App for App {
         }
         views::results(self, ctx);
         views::status_bar(self, ctx);
+        views::warnings_dialog(self, ctx);
         views::confirm::dialog(self, ctx);
         views::about::dialog(self, ctx);
     }

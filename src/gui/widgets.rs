@@ -204,6 +204,138 @@ pub fn title_strip(ui: &mut egui::Ui, text: &str) {
     );
 }
 
+/// Win98 progress bar: white sunken well filled with navy blocks.
+/// `None` draws the classic indeterminate marquee, for operations
+/// whose total the program cannot know in advance (the scan).
+pub fn progress_bar98(ui: &mut egui::Ui, width: f32, height: f32, fraction: Option<f32>) {
+    const BLOCK: f32 = 10.0;
+    const GAP: f32 = 2.0;
+    const BORDER: f32 = 3.0;
+
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    paint98_box(ui, rect, true, SUNKEN_BG);
+    let inner = rect.shrink(BORDER);
+    let capacity = ((inner.width() + GAP) / (BLOCK + GAP)).floor().max(1.0);
+    let painter = ui.painter();
+    let block = |index: f32| {
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(inner.left() + index * (BLOCK + GAP), inner.top()),
+            egui::vec2(BLOCK, inner.height()),
+        );
+        painter.rect_filled(bar.intersect(inner), 0.0, TITLE_BG);
+    };
+    match fraction {
+        Some(fraction) => {
+            let filled = (fraction.clamp(0.0, 1.0) * capacity).round() as i32;
+            for index in 0..filled {
+                block(index as f32);
+            }
+        }
+        None => {
+            // Marquee: a train of five blocks enters from the left,
+            // crosses the well and repeats, like the old copy dialogs.
+            const TRAIN: i32 = 5;
+            let period = capacity + TRAIN as f32;
+            let head = ((ui.input(|i| i.time) * 8.0) % period as f64).floor() as i32;
+            for step in 0..TRAIN {
+                let index = head - step;
+                if index >= 0 && (index as f32) < capacity {
+                    block(index as f32);
+                }
+            }
+        }
+    }
+}
+
+/// The classic Win98 "Flying Windows" screensaver, used as the busy
+/// state: little windows drift toward the upper-left corner, bigger
+/// as they get "closer", wrapping around the canvas. It keeps the
+/// panel background untouched and repaints from `time` alone, no
+/// app state.
+pub fn flying_windows98(ui: &mut egui::Ui) {
+    const TITLE: egui::Color32 = TITLE_BG;
+    const FACE: egui::Color32 = WIN_BG;
+    const LINE: egui::Color32 = egui::Color32::from_rgb(0x80, 0x80, 0x80);
+
+    let canvas = ui.available_rect_before_wrap();
+    ui.allocate_rect(canvas, egui::Sense::hover());
+    let painter = ui.painter();
+
+    let time = ui.input(|i| i.time);
+    // One window per row of the field: depth fixes its size and
+    // speed, phase fixes where it starts, so the loop needs no state.
+    const FIELDS: usize = 5;
+    const PER_FIELD: usize = 6;
+    let total_windows = (FIELDS * PER_FIELD) as f32;
+    for field in 0..FIELDS {
+        let depth = field as f32 / (FIELDS - 1) as f32;
+        let unit = 14.0 + 22.0 * depth; // window width grows with depth
+        let speed = 26.0 + 60.0 * depth;
+        let spread = 70.0 + 110.0 * depth;
+        for slot in 0..PER_FIELD {
+            // One even lane of the canvas height per window, plus a
+            // golden-ratio phase so x never lines up in columns.
+            let index = field * PER_FIELD + slot;
+            let lane = index as f32 / total_windows;
+            let seed = index as f64 * 0.618;
+            let x_travel = canvas.width() + spread + unit;
+            let y_travel = x_travel * 0.4;
+            let period = x_travel / speed;
+            let t = ((time + seed) % period as f64 / period as f64) as f32;
+            // From the right edge to beyond the left one.
+            let x = canvas.right() + spread * 0.5 - t * x_travel;
+            // Diagonal drift up, wrapping vertically across the whole
+            // canvas so every band of the hero keeps traffic.
+            let span = canvas.height() + 2.0 * unit;
+            let y = canvas.top() - unit
+                + ((lane * span) - t * y_travel).rem_euclid(span);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(x, y),
+                egui::vec2(unit, unit * 0.8),
+            );
+            if !rect.intersects(canvas) {
+                continue;
+            }
+            // The window itself: beveled gray face, navy title bar
+            // with the three buttons, a couple of content lines.
+            paint98_box(ui, rect, false, FACE);
+            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 4.0));
+            painter.rect_filled(bar, 0.0, TITLE);
+            for k in 0..3 {
+                let bx = rect.right() - 3.0 - k as f32 * 4.0;
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(bx, bar.center().y - 1.5),
+                        egui::vec2(3.0, 3.0),
+                    ),
+                    0.0,
+                    WIN_BG,
+                );
+            }
+            let line_w = rect.width() * 0.7;
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 3.0, rect.top() + 7.0),
+                    egui::vec2(line_w, 2.0),
+                ),
+                0.0,
+                LINE,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 3.0, rect.top() + 11.0),
+                    egui::vec2(line_w * 0.6, 2.0),
+                ),
+                0.0,
+                LINE,
+            );
+        }
+    }
+
+    // The status bar below explains what is running; the field
+    // carries no caption of its own.
+}
+
 /// Informative text without a box, for empty states.
 pub fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);

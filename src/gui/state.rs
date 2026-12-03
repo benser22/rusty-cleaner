@@ -24,12 +24,28 @@ pub enum Msg {
         moved_paths: Vec<String>,
         errors: Vec<String>,
     },
+    /// Interim clean progress: items already processed and total
+    /// planned, delivered repeatedly while the worker works.
+    Progress {
+        done: usize,
+        total: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
     Scan,
     Whitelist,
+}
+
+/// Column the findings table is sorted by; `None` keeps scan order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SortKey {
+    Path,
+    Category,
+    Kind,
+    Size,
+    Modified,
 }
 
 pub struct App {
@@ -50,8 +66,20 @@ pub struct App {
     pub findings: Vec<Finding>,
     pub warnings: Vec<String>,
     pub checked: Vec<bool>,
+    /// Live (done, total) of the running clean; `None` when idle or
+    /// scanning (the scan total is unknown until it finishes).
+    pub progress: Option<(usize, usize)>,
+    /// Active table sort and direction; `None` keeps scan order.
+    pub sort_key: Option<SortKey>,
+    pub sort_desc: bool,
+    /// Row order of the table: `order[row]` is the findings index
+    /// shown at that row. Rebuilt whenever findings or sort change.
+    pub order: Vec<usize>,
     pub confirm_open: bool,
     pub about_open: bool,
+    /// Modal listing the warnings of the last scan and the per-path
+    /// errors of the last clean; auto-opens when a clean has errors.
+    pub errors_open: bool,
 
     pub receiver: Option<Receiver<Msg>>,
 
@@ -101,8 +129,13 @@ impl App {
             findings: Vec::new(),
             warnings: Vec::new(),
             checked: Vec::new(),
+            progress: None,
+            sort_key: None,
+            sort_desc: false,
+            order: Vec::new(),
             confirm_open: false,
             about_open: false,
+            errors_open: false,
             was_minimized: false,
             restore_repaint_until: None,
             receiver: None,
@@ -125,6 +158,41 @@ impl App {
             .collect()
     }
 
+    /// Flips or sets the table sort and recomputes the row order.
+    pub fn toggle_sort(&mut self, key: SortKey) {
+        if self.sort_key == Some(key) {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_key = Some(key);
+            self.sort_desc = false;
+        }
+        self.rebuild_order();
+    }
+
+    /// Recomputes the row order for the active sort; with no sort,
+    /// the scan order is kept. Stable sort, so ties keep scan order.
+    pub fn rebuild_order(&mut self) {
+        let mut order: Vec<usize> = (0..self.findings.len()).collect();
+        if let Some(key) = self.sort_key {
+            let findings = &self.findings;
+            let desc = self.sort_desc;
+            order.sort_by(|&a, &b| {
+                let ord = match key {
+                    SortKey::Path => findings[a]
+                        .path
+                        .to_lowercase()
+                        .cmp(&findings[b].path.to_lowercase()),
+                    SortKey::Category => findings[a].category.cmp(&findings[b].category),
+                    SortKey::Kind => findings[a].kind.cmp(&findings[b].kind),
+                    SortKey::Size => findings[a].size_bytes.cmp(&findings[b].size_bytes),
+                    SortKey::Modified => findings[a].modified.cmp(&findings[b].modified),
+                };
+                if desc { ord.reverse() } else { ord }
+            });
+        }
+        self.order = order;
+    }
+
     pub fn selected_bytes(&self) -> u64 {
         self.selected_indices()
             .iter()
@@ -144,6 +212,7 @@ impl App {
             .collect();
         scanner::dedupe_findings(&mut self.findings);
         self.checked = vec![false; self.findings.len()];
+        self.rebuild_order();
         self.status = scan_status_summary(&self.findings, &self.warnings, origin);
     }
 
@@ -222,6 +291,7 @@ impl App {
             .collect();
         self.confirm_open = false;
         self.busy = true;
+        self.progress = Some((0, items.len()));
         self.status = format!("Moviendo {} elemento(s) a la Papelera…", items.len());
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -236,8 +306,18 @@ impl App {
                     .iter()
                     .map(|r| format!("{}: {}", r.path, r.error.clone().unwrap_or_default()))
                     .collect();
-                let (moved_paths, bytes, move_errors) =
-                    cleaner::move_to_trash(&valid, &SystemTrash);
+                // Revalidate may trim the plan; the progress count and
+                // the bar are anchored to what will actually be moved.
+                let progress_tx = tx.clone();
+                let total = valid.len();
+                let _ = tx.send(Msg::Progress { done: 0, total });
+                let (moved_paths, bytes, move_errors) = cleaner::move_to_trash_with_progress(
+                    &valid,
+                    &SystemTrash,
+                    |done| {
+                        let _ = progress_tx.send(Msg::Progress { done, total });
+                    },
+                );
                 Ok((moved_paths, bytes, errors, move_errors))
             })();
 
@@ -283,25 +363,57 @@ impl App {
     }
 
     /// Consumes thread messages and updates state. Called at the
-    /// beginning of each frame.
-    pub fn poll_messages(&mut self) {
-        let Some(rx) = &self.receiver else { return };
-        match rx.try_recv() {
-            Ok(Msg::Scan { findings, warnings }) => {
+    /// beginning of each frame. Progress messages are drained to the
+    /// latest one, so a burst of updates paints a single frame; the
+    /// terminal message ends the round.
+    pub fn poll_messages(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.receiver.as_ref() else { return };
+        let mut terminal = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Progress { done, total }) => {
+                    self.progress = Some((done, total));
+                    self.status = format!("Moviendo {done}/{total} elemento(s) a la Papelera…");
+                }
+                Ok(msg @ (Msg::Scan { .. } | Msg::Clean { .. })) => {
+                    terminal = Some(msg);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.receiver = None;
+            self.busy = false;
+        }
+
+        match terminal {
+            Some(Msg::Scan { findings, warnings }) => {
                 self.busy = false;
+                self.progress = None;
                 self.receiver = None;
                 self.set_results(findings, warnings, "Escaneo");
             }
-            Ok(Msg::Clean {
+            // The drain loop breaks on terminal messages only, so a
+            // bare `Progress` never reaches this match.
+            Some(Msg::Progress { .. }) => unreachable!(),
+            Some(Msg::Clean {
                 moved,
                 bytes,
                 moved_paths,
                 errors,
             }) => {
                 self.busy = false;
+                self.progress = None;
                 self.receiver = None;
                 self.findings.retain(|f| !moved_paths.contains(&f.path));
                 self.checked = vec![false; self.findings.len()];
+                self.rebuild_order();
                 if errors.is_empty() {
                     self.status = format!(
                         "Listo: {moved} elemento(s) movidos a la Papelera ({}).",
@@ -309,17 +421,21 @@ impl App {
                     );
                 } else {
                     self.warnings = errors.clone();
+                    self.errors_open = true;
                     self.status = format!(
                         "Listo con avisos: {moved} movido(s), {} error(es).",
                         errors.len()
                     );
                 }
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.receiver = None;
-                self.busy = false;
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
+            None => {}
+        }
+
+        // While a worker runs, keep frames flowing: the live counter,
+        // the progress bar and the disabled controls stay animated
+        // even when the mouse is still.
+        if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 }

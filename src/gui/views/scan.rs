@@ -4,13 +4,16 @@
 use eframe::egui;
 
 use crate::domain::rule::Category;
-use crate::gui::state::App;
+use crate::gui::state::{App, SortKey};
 use crate::gui::theme::{self, DANGER, SUNKEN_BG, TEXT};
 
 use crate::gui::widgets;
 
-/// Yellow of the «revisar» chip (classic Win98 warning tone).
+/// Yellow of the «revisar» badge (classic Win98 warning tone).
 const REVIEW_YELLOW: egui::Color32 = egui::Color32::from_rgb(0xB8, 0x86, 0x00);
+
+/// Dark gray of the header band, with white text over it.
+const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x60, 0x60, 0x60);
 
 pub fn toolbar(app: &mut App, ctx: &egui::Context) {
     egui::TopBottomPanel::top("scan_bar")
@@ -51,7 +54,9 @@ pub fn toolbar(app: &mut App, ctx: &egui::Context) {
 
 pub fn findings(app: &mut App, ui: &mut egui::Ui) {
     if app.busy && app.findings.is_empty() {
-        widgets::hint(ui, "Trabajando…");
+        // Scanning: the retro screensaver carries the wait (the live
+        // counter and bar live in the status bar below).
+        widgets::flying_windows98(ui);
         return;
     }
     if app.findings.is_empty() {
@@ -68,7 +73,7 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
         const KIND_W: f32 = 70.0;
         const SIZE_W: f32 = 80.0;
         const MODIFIED_W: f32 = 115.0;
-        const CHIP_W: f32 = 130.0;
+        const COPY_W: f32 = 90.0;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -76,31 +81,101 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                 // Manual rows instead of a Grid: a row that is
                 // checked gets a light gray band painted before its
                 // cells.
+                // The gaps between columns must come out of the path
+                // column: forgetting them made every band and cell
+                // overflow the viewport by their total width.
                 let path_w = (ui.available_width()
                     - CHECK_W
                     - CATEGORY_W
                     - KIND_W
                     - SIZE_W
                     - MODIFIED_W
-                    - CHIP_W)
-                    .max(120.0);
+                    - COPY_W
+                    - 6.0 * 10.0)
+                    .max(30.0);
+                // Exact span of the table: the header band and the
+                // selected-row bands end at the same x, instead of
+                // each trusting the scroll viewport's available width.
+                let table_w = CHECK_W
+                    + CATEGORY_W
+                    + KIND_W
+                    + SIZE_W
+                    + MODIFIED_W
+                    + path_w
+                    + COPY_W
+                    + 6.0 * 10.0;
 
                 ui.spacing_mut().item_spacing.x = 10.0;
+
+                // Dark gray band behind the header row, painted
+                // before the labels so it sits underneath.
+                let cursor = ui.cursor();
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(cursor.left(), cursor.top()),
+                        egui::pos2(cursor.left() + table_w, cursor.top() + HEADER_H),
+                    ),
+                    0.0,
+                    HEADER_BG,
+                );
+
+                // Sortable headers: click toggles asc/desc, and the
+                // active column carries the direction arrow.
+                let arrow = |app: &App, key: SortKey| {
+                    (app.sort_key == Some(key)).then_some(app.sort_desc)
+                };
                 ui.horizontal(|ui| {
-                    header_cell(ui, CHECK_W, "✔");
-                    header_cell(ui, CATEGORY_W, "Categoría");
-                    header_cell(ui, KIND_W, "Tipo");
-                    header_cell(ui, SIZE_W, "Tamaño");
-                    header_cell(ui, MODIFIED_W, "Modificado");
-                    header_cell(ui, path_w, "Ruta");
-                    header_cell(ui, CHIP_W, "Aviso");
+                    header_cell(ui, CHECK_W, "✔", None);
+                    if header_cell(
+                        ui,
+                        CATEGORY_W,
+                        "Categoría",
+                        Some((SortKey::Category, arrow(app, SortKey::Category))),
+                    ) {
+                        app.toggle_sort(SortKey::Category);
+                    }
+                    if header_cell(
+                        ui,
+                        KIND_W,
+                        "Tipo",
+                        Some((SortKey::Kind, arrow(app, SortKey::Kind))),
+                    ) {
+                        app.toggle_sort(SortKey::Kind);
+                    }
+                    if header_cell(
+                        ui,
+                        SIZE_W,
+                        "Tamaño",
+                        Some((SortKey::Size, arrow(app, SortKey::Size))),
+                    ) {
+                        app.toggle_sort(SortKey::Size);
+                    }
+                    if header_cell(
+                        ui,
+                        MODIFIED_W,
+                        "Modificado",
+                        Some((SortKey::Modified, arrow(app, SortKey::Modified))),
+                    ) {
+                        app.toggle_sort(SortKey::Modified);
+                    }
+                    if header_cell(
+                        ui,
+                        path_w,
+                        "Ruta",
+                        Some((SortKey::Path, arrow(app, SortKey::Path))),
+                    ) {
+                        app.toggle_sort(SortKey::Path);
+                    }
+                    header_cell(ui, COPY_W, "Copiar ruta", None);
                 });
 
-                for i in 0..app.findings.len() {
+                // Rows follow the active sort (`order[row]` maps to
+                // the findings index).
+                for &i in &app.order {
                     let cursor = ui.cursor();
                     let row_rect = egui::Rect::from_min_max(
                         egui::pos2(cursor.left(), cursor.top()),
-                        egui::pos2(cursor.left() + ui.available_width(), cursor.top() + ROW_H),
+                        egui::pos2(cursor.left() + table_w, cursor.top() + ROW_H),
                     );
                     if app.checked[i] {
                         ui.painter().rect_filled(row_rect, 0.0, theme::LIGHT_FACE);
@@ -132,24 +207,35 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                             // Truncated; egui shows the full path on hover.
                             ui.add(egui::Label::new(&finding.path).truncate());
                         });
-                        cell(ui, CHIP_W, ROW_H, |ui| {
-                            if finding.review {
-                                ui.label(
-                                    egui::RichText::new("Grande (> 2 GB)").color(REVIEW_YELLOW),
-                                )
-                                .on_hover_text(REVIEW_EXPLANATION);
-                            }
+                        cell(ui, COPY_W, ROW_H, |ui| {
+                            // Icon centered in its cell; the review
+                            // badge, when present, sits left of it.
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let spare = (COPY_W - 24.0).max(0.0);
+                                let (pad, _) = ui.allocate_exact_size(
+                                    egui::vec2(spare / 2.0, ROW_H),
+                                    egui::Sense::hover(),
+                                );
+                                let _ = pad;
+                                if copy_button98(ui, &finding.path) {
+                                    app.status = format!("Ruta copiada: {}", finding.path);
+                                }
+                                if finding.review {
+                                    review_badge(ui);
+                                }
+                            });
                         });
                     });
 
                     // The whole row toggles the checkbox. Registered
                     // after the cells so it is on top, but starting
-                    // right of the checkbox cell, which keeps owning
-                    // its own clicks.
+                    // right of the checkbox cell (which keeps owning
+                    // its own clicks) and ending before the copy
+                    // button, which owns its column's clicks.
                     let row_rect = row_ui.response.rect;
                     let hit_rect = egui::Rect::from_min_max(
                         egui::pos2(row_rect.left() + CHECK_W, row_rect.top()),
-                        egui::pos2(row_rect.right(), row_rect.bottom()),
+                        egui::pos2(row_rect.right() - COPY_W, row_rect.bottom()),
                     );
                     let row = ui.interact(
                         hit_rect,
@@ -167,8 +253,71 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// What the «Grande» chip means, shown as a tooltip in the GUI.
+/// What the «Grande» badge means, shown as a tooltip in the GUI.
 const REVIEW_EXPLANATION: &str = "La carpeta supera 2 GB. Se lista para que tú decidas: nunca se marca sola. Revisa su contenido antes de limpiarla.";
+
+/// Small yellow badge marking a «revisar» finding (> 2 GB) beside
+/// the copy button, so the warning survives the chip's removal.
+fn review_badge(ui: &mut egui::Ui) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    response.on_hover_text(REVIEW_EXPLANATION.to_string());
+    ui.painter().rect_filled(rect, 2.0, REVIEW_YELLOW);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "!",
+        egui::FontId::proportional(10.0),
+        egui::Color32::BLACK,
+    );
+}
+
+/// Small icon button that copies a path to the clipboard: two
+/// overlapping sheets, hand-painted. Returns true when clicked.
+fn copy_button98(ui: &mut egui::Ui, path: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
+    let ink = if response.hovered() {
+        TEXT
+    } else {
+        egui::Color32::from_rgb(0x50, 0x50, 0x50)
+    };
+    let paper = if response.hovered() {
+        egui::Color32::WHITE
+    } else {
+        theme::LIGHT_FACE
+    };
+    let painter = ui.painter();
+    // Pressed: the icon sinks one pixel down-right and springs back
+    // on release, like a real button.
+    let rect = if response.is_pointer_button_down_on() {
+        rect.translate(egui::vec2(1.0, 1.0))
+    } else {
+        rect
+    };
+    // Back sheet: same size as the front one, offset 4px up-right,
+    // so it peeks as a thin L-shaped edge, not as a second square.
+    let back = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 4.0, rect.top()),
+        egui::vec2(11.0, 13.0),
+    );
+    painter.rect_filled(back, 0.0, paper);
+    painter.rect_stroke(back, 0.0, egui::Stroke::new(1.0_f32, ink), egui::StrokeKind::Outside);
+    // Front sheet, down-left, overlapping most of the back one.
+    let front = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.bottom() - 14.0),
+        egui::vec2(11.0, 13.0),
+    );
+    painter.rect_filled(front, 0.0, paper);
+    painter.rect_stroke(front, 0.0, egui::Stroke::new(1.0_f32, ink), egui::StrokeKind::Outside);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        ui.ctx().copy_text(path.to_string());
+        true
+    } else {
+        false
+    }
+}
 
 /// One fixed-width, left-aligned table cell of one row height.
 fn cell(ui: &mut egui::Ui, width: f32, height: f32, content: impl FnOnce(&mut egui::Ui)) {
@@ -186,10 +335,48 @@ fn cell(ui: &mut egui::Ui, width: f32, height: f32, content: impl FnOnce(&mut eg
     );
 }
 
-fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
-    cell(ui, width, 20.0, |ui| {
-        ui.label(egui::RichText::new(text).strong());
+/// Height of the table header band.
+const HEADER_H: f32 = 22.0;
+
+/// One header cell. `sort` makes it clickable and, when the column
+/// is the active sort, shows the direction arrow. Returns true when
+/// clicked.
+fn header_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    text: &str,
+    sort: Option<(SortKey, Option<bool>)>,
+) -> bool {
+    let mut clicked = false;
+    cell(ui, width, HEADER_H, |ui| {
+        ui.label(egui::RichText::new(text).strong().color(egui::Color32::WHITE));
+        // The direction marker is a hand-painted triangle, not a
+        // glyph: the default font renders ▲/▼ as an empty box.
+        if let Some((_, Some(desc))) = sort {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, HEADER_H), egui::Sense::hover());
+            let c = rect.center();
+            let tip = if desc { c.y - 2.0 } else { c.y + 2.0 };
+            let base = if desc { c.y + 2.0 } else { c.y - 2.0 };
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x, tip),
+                    egui::pos2(c.x - 4.0, base),
+                    egui::pos2(c.x + 4.0, base),
+                ],
+                egui::Color32::WHITE,
+                egui::Stroke::NONE,
+            ));
+        }
+        if let Some((key, _)) = sort {
+            let response =
+                ui.interact(ui.max_rect(), egui::Id::new(("sort-header", key)), egui::Sense::click());
+            clicked = response.clicked();
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
     });
+    clicked
 }
 
 fn actions_row(app: &mut App, ui: &mut egui::Ui) {
