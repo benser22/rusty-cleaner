@@ -13,6 +13,8 @@ pub fn system_vars() -> BTreeMap<String, String> {
         "APPDATA",
         "LOCALAPPDATA",
         "USERPROFILE",
+        "TEMP",
+        "TMP",
         "PROGRAMFILES",
         "PROGRAMFILES(X86)",
         "PROGRAMDATA",

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 
+use crate::domain::rule::Category;
+
 /// Detected item kind.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -20,12 +22,19 @@ pub struct Finding {
     pub rule_id: String,
     /// Associated application name.
     pub app: String,
+    /// Trash category; `None` for manual searches (`find`).
+    #[serde(default)]
+    pub category: Option<Category>,
     /// Full path as displayed and revalidated.
     pub path: String,
     /// Item kind.
     pub kind: Kind,
     /// Size in bytes (whole tree if a directory).
     pub size_bytes: u64,
+    /// Big folder (> 2 GB): listed, but never preselected and worth
+    /// a second look before cleaning.
+    #[serde(default)]
+    pub review: bool,
     /// Most recent modification date, if readable.
     pub modified: Option<SystemTime>,
 }

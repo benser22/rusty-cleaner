@@ -4,8 +4,7 @@ use std::path::PathBuf;
 
 use crate::cli::args::Format;
 use crate::domain::finding::Finding;
-use crate::domain::report::{DeepReport, ScanReport};
-use crate::engine::deep::DeepFinding;
+use crate::domain::report::ScanReport;
 use crate::presentation::{html, table};
 
 const READ_ONLY_FOOTER: &str = "Modo solo lectura. Nada ha sido modificado.";
@@ -16,7 +15,7 @@ pub fn emit(findings: &[Finding], warnings: &[String], format: Format, output: O
         Format::Table => table::print_table(findings, READ_ONLY_FOOTER),
         Format::Json => write_or_print_json(
             &ScanReport {
-                schema_version: 1,
+                schema_version: 2,
                 tool: env!("CARGO_PKG_VERSION").into(),
                 generated_at: chrono::Local::now().to_rfc3339(),
                 findings: findings.to_vec(),
@@ -25,31 +24,6 @@ pub fn emit(findings: &[Finding], warnings: &[String], format: Format, output: O
             output,
         ),
         Format::Html => write_html(|| html::html(findings, warnings), output),
-    }
-}
-
-/// Emits a deep-mode report in the requested format.
-pub fn emit_deep(
-    findings: &[DeepFinding],
-    warnings: &[String],
-    format: Format,
-    output: Option<PathBuf>,
-) {
-    let footer = "Modo solo lectura (profundo). Nada ha sido modificado ni puede limpiarse desde este informe.";
-    match format {
-        Format::Table => table::print_deep_table(findings, footer),
-        Format::Json => write_or_print_json(
-            &DeepReport {
-                schema_version: 2,
-                mode: "deep".into(),
-                tool: env!("CARGO_PKG_VERSION").into(),
-                generated_at: chrono::Local::now().to_rfc3339(),
-                findings: findings.to_vec(),
-                warnings: warnings.to_vec(),
-            },
-            output,
-        ),
-        Format::Html => write_html(|| html::html_deep(findings, warnings), output),
     }
 }
 

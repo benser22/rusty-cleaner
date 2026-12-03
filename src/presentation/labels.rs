@@ -1,28 +1,24 @@
 //! Spanish labels shared by the terminal table and the GUI.
 
 use crate::domain::finding::Kind;
-use crate::engine::deep::{Confidence, OrphanStatus};
+use crate::domain::rule::Category;
 
-pub fn deep_status_label(status: OrphanStatus) -> &'static str {
-    match status {
-        OrphanStatus::Orphan => "huérfano",
-        OrphanStatus::Residual => "residual",
-        OrphanStatus::Unverified => "dudoso",
-    }
-}
-
-pub fn deep_confidence_label(confidence: Confidence) -> &'static str {
-    match confidence {
-        Confidence::High => "alta",
-        Confidence::Medium => "media",
-        Confidence::Low => "baja",
+/// Spanish name of a trash category; `None` is a manual search.
+pub fn category_label(category: Option<Category>) -> &'static str {
+    match category {
+        Some(Category::Temp) => "Temporales",
+        Some(Category::BrowserCache) => "Cachés de navegador",
+        Some(Category::DevCache) => "Cachés de desarrollo",
+        Some(Category::AppCache) => "Cachés de apps",
+        Some(Category::AppLeftover) => "Restos de apps",
+        None => "Búsqueda",
     }
 }
 
 pub fn kind_label(kind: Kind) -> &'static str {
     match kind {
-        Kind::Directory => "carpeta",
-        Kind::File => "archivo",
+        Kind::Directory => "Carpeta",
+        Kind::File => "Archivo",
     }
 }
 

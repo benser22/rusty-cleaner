@@ -69,16 +69,48 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     theme::sunken(ui, SUNKEN_BG, true, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for index in 0..app.whitelist_paths.len() {
-                ui.horizontal(|ui| {
-                    ui.label(&app.whitelist_paths[index]);
-                    if widgets::button98(ui, "Quitar", egui::vec2(0.0, 22.0), true) {
-                        app.whitelist_paths.remove(index);
-                        app.whitelist_save();
-                    }
-                });
-            }
-        });
+        const ROW_H: f32 = 22.0;
+        const BUTTON_W: f32 = 76.0;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Fixed-width path column, so every «Quitar» button
+                // lines up in its own column at the right edge.
+                let path_w = (ui.available_width() - BUTTON_W).max(120.0);
+                let mut remove: Option<usize> = None;
+
+                for (index, path) in app.whitelist_paths.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(path_w, ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                // Pin the column width: egui advances
+                                // the cursor by the content size, and
+                                // the paths differ per row.
+                                ui.set_min_width(path_w);
+                                ui.set_min_height(ROW_H);
+                                // Truncated; egui shows the full path
+                                // on hover.
+                                ui.add(egui::Label::new(path).truncate());
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::button98(ui, "Quitar", egui::vec2(0.0, ROW_H), true) {
+                                remove = Some(index);
+                            }
+                        });
+                    });
+                }
+
+                // Removing inside the loop would shift the indices of
+                // the rows below within the same frame.
+                if let Some(index) = remove {
+                    app.whitelist_paths.remove(index);
+                    app.whitelist_save();
+                }
+            });
     });
 }

@@ -3,7 +3,6 @@
 
 pub mod cleaner;
 pub mod deep;
-pub mod find;
 pub mod safety;
 pub mod scanner;
 pub mod shortcut;

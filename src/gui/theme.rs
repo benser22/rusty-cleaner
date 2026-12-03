@@ -48,7 +48,9 @@ pub fn apply_win98_style(ctx: &egui::Context) {
     visuals.panel_fill = PANEL_BG;
     visuals.window_fill = WIN_BG;
     visuals.window_stroke = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x40, 0x40, 0x40));
-    visuals.override_text_color = Some(TEXT);
+    // No `override_text_color` here: it would repaint the selected
+    // glyphs black over the navy selection background. Widget text
+    // stays black through the `fg_stroke` colors below.
     for widgets in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
@@ -61,12 +63,31 @@ pub fn apply_win98_style(ctx: &egui::Context) {
         widgets.weak_bg_fill = WIN_BG;
         widgets.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
     }
-    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0xD4, 0xD0, 0xC8);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xD4, 0xD0, 0xC8);
-    visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(0xB4, 0xB4, 0xB4);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0xB4, 0xB4, 0xB4);
-    visuals.selection.bg_fill = TITLE_BG;
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, BEVEL_LIGHT);
+    // egui checkboxes are the only stock widgets we show; their box
+    // takes `bg_fill`, so they read as white, not as panel gray.
+    visuals.widgets.inactive.bg_fill = SUNKEN_BG;
+    visuals.widgets.hovered.bg_fill = SUNKEN_BG;
+    visuals.widgets.active.bg_fill = SUNKEN_BG;
+    visuals.widgets.inactive.weak_bg_fill = SUNKEN_BG;
+    visuals.widgets.hovered.weak_bg_fill = SUNKEN_BG;
+    visuals.widgets.active.weak_bg_fill = SUNKEN_BG;
+    // Placeholder (hint) text of the text inputs: gray, like Win98.
+    visuals.weak_text_color = Some(BEVEL_DARK);
+    // Solid scroll bars, always at full width: the retro look has no
+    // hover-widening animation. `foreground_color` paints the handle
+    // with the text color: the stock alternative takes `bg_fill`, and
+    // that one is white (checkboxes) over a white track.
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    style.spacing.scroll.bar_width = 16.0;
+    style.spacing.scroll.bar_inner_margin = 2.0;
+    style.spacing.scroll.bar_outer_margin = 2.0;
+    style.spacing.scroll.foreground_color = true;
+    // Selectable labels keep their normal glyph color (egui paints
+    // the selection rect behind the text), so a navy background would
+    // turn black glyphs unreadable. The palette gray keeps black text
+    // readable, like the Windows inactive selection.
+    visuals.selection.bg_fill = BEVEL_DARK;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, BEVEL_DARK);
     visuals.extreme_bg_color = SUNKEN_BG;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     ctx.set_style(style);

@@ -80,7 +80,29 @@ pub fn button98_face(
     face_override: egui::Color32,
     text_color: egui::Color32,
 ) -> bool {
-    let font = egui::FontId::proportional(BODY_FONT);
+    button98_sized(
+        ui,
+        text,
+        min_size,
+        enabled,
+        face_override,
+        text_color,
+        BODY_FONT,
+    )
+}
+
+/// Like `button98_face`, with an explicit font size (one point less
+/// for the compact footer button).
+pub fn button98_sized(
+    ui: &mut egui::Ui,
+    text: &str,
+    min_size: egui::Vec2,
+    enabled: bool,
+    face_override: egui::Color32,
+    text_color: egui::Color32,
+    font_size: f32,
+) -> bool {
+    let font = egui::FontId::proportional(font_size);
     let text_size = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, TEXT)
@@ -106,7 +128,7 @@ pub fn button98_face(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::proportional(BODY_FONT),
+        egui::FontId::proportional(font_size),
         color,
     );
     enabled && response.clicked()
@@ -162,6 +184,24 @@ pub fn combo_row(ui: &mut egui::Ui, width: f32, label: &str, selected: bool) -> 
         if highlighted { BEVEL_LIGHT } else { TEXT },
     );
     response.clicked()
+}
+
+/// Retro title strip: navy bar with white bold text. Used by the
+/// confirmation and about dialogs.
+pub fn title_strip(ui: &mut egui::Ui, text: &str) {
+    let height = 20.0;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(rect, 0.0, TITLE_BG);
+    ui.painter().text(
+        egui::pos2(rect.left() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(BODY_FONT),
+        egui::Color32::WHITE,
+    );
 }
 
 /// Informative text without a box, for empty states.

@@ -2,10 +2,10 @@
 //! the shared pieces (tabs, results container, status
 //! state and HTML export).
 
+pub mod about;
 pub mod confirm;
-pub mod deep;
-pub mod find;
 pub mod scan;
+pub mod titlebar;
 pub mod whitelist;
 
 use eframe::egui;
@@ -30,12 +30,7 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for (tab, label) in [
-                    (Tab::Scan, "Escanear"),
-                    (Tab::Deep, "Huérfanos"),
-                    (Tab::Find, "Buscar archivos"),
-                    (Tab::Whitelist, "Whitelist"),
-                ] {
+                for (tab, label) in [(Tab::Scan, "Escáner"), (Tab::Whitelist, "Whitelist")] {
                     let selected = app.tab == tab;
                     let face = if selected {
                         theme::LIGHT_FACE
@@ -53,18 +48,17 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                         app.tab = tab;
                         app.status = match tab {
                             Tab::Scan => "Solo lectura: escanear no modifica nada.".into(),
-                            Tab::Deep => {
-                                "Solo lectura: huérfanos por huellas; nada se limpia.".into()
-                            }
-                            Tab::Find => {
-                                "Búsqueda de solo lectura en la carpeta que elijas.".into()
-                            }
                             Tab::Whitelist => {
                                 "Estas rutas nunca se sugerirán ni se limpiarán.".into()
                             }
                         };
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button98(ui, "Acerca de…", egui::vec2(0.0, 24.0), true) {
+                        app.about_open = true;
+                    }
+                });
             });
             ui.add_space(4.0);
         });
@@ -85,39 +79,90 @@ pub fn results(app: &mut App, ctx: &egui::Context) {
         )
         .show(ctx, |ui| match app.tab {
             Tab::Whitelist => whitelist::list(app, ui),
-            Tab::Deep => deep::findings(app, ui),
             _ => scan::findings(app, ui),
         });
 }
 
 pub fn status_bar(app: &mut App, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("status")
+        // egui keeps each panel's height from the previous frame
+        // (`PanelState`); during the minimized frames the wrapped
+        // status text lays out at a tiny width and the stored height
+        // balloons, covering the table after a restore. A fixed
+        // height sidesteps that entirely: the panel is always tall
+        // enough for the wrapped two-line status text, whatever the
+        // stored state says. Always one row: the text truncates
+        // instead of wrapping, so the height never changes.
+        .exact_height(40.0)
         .frame(egui::Frame::default().fill(PANEL_BG).inner_margin(4.0))
         .show(ctx, |ui| {
-            ui.add_space(2.0);
-            theme::sunken(ui, PANEL_BG, true, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(&app.status);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let has_results = match app.tab {
-                            Tab::Whitelist => false,
-                            Tab::Deep => !app.deep_findings.is_empty(),
-                            Tab::Scan | Tab::Find => !app.findings.is_empty(),
-                        };
-                        if has_results
-                            && !app.busy
-                            && widgets::button98(ui, "Informe HTML…", egui::vec2(0.0, 22.0), true)
-                        {
-                            if app.tab == Tab::Deep {
-                                save_html_deep(&app.deep_findings, &app.warnings);
-                            } else {
-                                save_html(&app.findings, &app.warnings);
-                            }
-                        }
-                    });
+            // Sunken double bevel with the minimum vertical padding:
+            // the box fills the bar and the text row sits centered,
+            // one line or two.
+            egui::Frame::default()
+                .fill(PANEL_BG)
+                .stroke(egui::Stroke::new(1.0_f32, theme::BEVEL_DARK))
+                .inner_margin(egui::Margin {
+                    left: 4,
+                    right: 4,
+                    top: 2,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::Frame::default()
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BEVEL_LIGHT))
+                        .inner_margin(egui::Margin {
+                            left: 6,
+                            right: 6,
+                            top: 2,
+                            bottom: 2,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_height(ui.available_height());
+                            status_row(app, ui);
+                        });
                 });
-            });
         });
+}
+
+/// The footer's content: the «Informe HTML» button on the right and
+/// the wrapped status text on the remaining width.
+fn status_row(app: &mut App, ui: &mut egui::Ui) {
+    // Right-to-left: the button takes the right edge first and the
+    // status text gets the remaining width. Always one row: long
+    // text truncates with an ellipsis and shows in full on hover.
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let has_results = match app.tab {
+            Tab::Whitelist => false,
+            Tab::Scan => !app.findings.is_empty(),
+        };
+        if has_results
+            && !app.busy
+            && widgets::button98_sized(
+                ui,
+                "Informe HTML…",
+                egui::vec2(0.0, 20.0),
+                true,
+                theme::WIN_BG,
+                theme::TEXT,
+                theme::BODY_FONT - 1.0,
+            )
+        {
+            save_html(&app.findings, &app.warnings);
+        }
+        // Nested left-to-right scope: everything left of the
+        // button, starting at the left margin.
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            if let Some(selection) = app.selection_line() {
+                ui.add(egui::Label::new(egui::RichText::new(selection).strong()).truncate());
+            }
+            // egui already shows the full text on hover when a
+            // truncated label is elided; adding our own here would
+            // stack a second tooltip.
+            ui.add(egui::Label::new(app.status_line()).truncate());
+        });
+    });
 }
 
 /// Saves the HTML report wherever the user chooses.
@@ -131,22 +176,6 @@ fn save_html(findings: &[Finding], warnings: &[String]) {
         return;
     };
     let html = crate::presentation::html::html(findings, warnings);
-    if let Err(e) = std::fs::write(&path, &html) {
-        eprintln!("error: no se pudo escribir {}: {e}", path.display());
-    }
-}
-
-/// Saves the deep-mode HTML report (read-only).
-fn save_html_deep(findings: &[crate::engine::deep::DeepFinding], warnings: &[String]) {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Guardar informe profundo (HTML)")
-        .add_filter("Informe HTML", &["html"])
-        .set_file_name("informe-profundo.html")
-        .save_file()
-    else {
-        return;
-    };
-    let html = crate::presentation::html::html_deep(findings, warnings);
     if let Err(e) = std::fs::write(&path, &html) {
         eprintln!("error: no se pudo escribir {}: {e}", path.display());
     }

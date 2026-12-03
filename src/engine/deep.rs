@@ -13,8 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::domain::finding::Kind;
-use crate::domain::rule::{self, LocationKind, Risk, Rule};
+use crate::domain::finding::{Finding, Kind};
+use crate::domain::rule::{self, Category, LocationKind, Risk, Rule};
 use crate::engine::safety;
 use crate::engine::scanner;
 use crate::engine::shortcut;
@@ -187,6 +187,9 @@ pub fn scan_deep(
 
     let selected: Vec<Rule> = rule::catalog()
         .into_iter()
+        // Only leftover rules carry the deep contract; general
+        // category rules (with wildcards) are out of scope here.
+        .filter(|rule| rule.category == Category::AppLeftover)
         .filter(|rule| app_filter.is_none_or(|name| rule.app.eq_ignore_ascii_case(name)))
         .collect();
     if selected.is_empty() {
@@ -275,6 +278,27 @@ pub fn scan_deep(
             })
     });
     findings
+}
+
+/// Converts orphan findings into cleanable findings of the
+/// `AppLeftover` category. Residual (app installed) and unverified
+/// findings stay out: they are reported as evidence, never cleaned.
+/// The rest of the deep detail (`DeepFinding`) remains internal.
+pub fn orphan_findings(findings: &[DeepFinding]) -> Vec<Finding> {
+    findings
+        .iter()
+        .filter(|finding| finding.status == OrphanStatus::Orphan)
+        .map(|finding| Finding {
+            rule_id: finding.rule_id.clone(),
+            app: finding.app.clone(),
+            category: Some(Category::AppLeftover),
+            path: finding.path.clone(),
+            kind: finding.kind,
+            size_bytes: finding.size_bytes,
+            review: scanner::is_review(finding.size_bytes),
+            modified: finding.modified,
+        })
+        .collect()
 }
 
 fn status_rank(status: OrphanStatus) -> u8 {
@@ -719,7 +743,7 @@ fn collect_shortcuts(env: &Env<'_>, warnings: &mut Vec<String>) -> Vec<LinkInfo>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::rule::{DeepLocation, DeepRule};
+    use crate::domain::rule::{Category, DeepLocation, DeepRule};
     use crate::engine::safety;
     use tempfile::TempDir;
 
@@ -770,6 +794,36 @@ mod tests {
             let findings = scan_deep(&self.vars, Some(app), &[], whitelist, &mut warnings);
             (findings, warnings)
         }
+    }
+
+    #[test]
+    fn only_orphans_become_cleanable_findings() {
+        let deep_finding = |status: OrphanStatus| DeepFinding {
+            rule_id: "discord-residual".into(),
+            app: "discord".into(),
+            path: r"C:\u\AppData\Roaming\discord".into(),
+            kind: Kind::Directory,
+            size_bytes: 10,
+            modified: None,
+            location: LocationKind::Catalog,
+            status,
+            confidence: Confidence::High,
+            risk: Risk::Low,
+            evidence: Evidence {
+                summary: "test".into(),
+                witnesses: 3,
+                signals: Vec::new(),
+            },
+        };
+        let findings = orphan_findings(&[
+            deep_finding(OrphanStatus::Orphan),
+            deep_finding(OrphanStatus::Residual),
+            deep_finding(OrphanStatus::Unverified),
+        ]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, Some(Category::AppLeftover));
+        assert_eq!(findings[0].path, r"C:\u\AppData\Roaming\discord");
+        assert!(!findings[0].review);
     }
 
     #[test]
@@ -947,9 +1001,13 @@ mod tests {
         let rule = Rule {
             id: "test".into(),
             app: "test".into(),
+            category: Category::AppLeftover,
             description: "test".into(),
+            justify: "test".into(),
             paths: Vec::new(),
             risk: Risk::Low,
+            min_age: None,
+            special: None,
             deep: DeepRule {
                 install_roots: Vec::new(),
                 anchors: Vec::new(),

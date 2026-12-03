@@ -4,6 +4,48 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+use crate::domain::rule::Category;
+
+/// Trash category selectable on the command line.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[value(rename_all = "kebab-case")]
+pub enum CategoryArg {
+    /// User temporaries (%TEMP% and friends)
+    Temp,
+    /// Browser caches (Chrome, Edge, Firefox…)
+    BrowserCache,
+    /// Development tool caches (npm, cargo, Go…)
+    DevCache,
+    /// App caches, dumps and old logs
+    AppCache,
+    /// Leftovers of uninstalled apps (deep footprint analysis)
+    AppLeftover,
+}
+
+impl CategoryArg {
+    /// The domain category it maps to.
+    pub fn category(self) -> Category {
+        match self {
+            CategoryArg::Temp => Category::Temp,
+            CategoryArg::BrowserCache => Category::BrowserCache,
+            CategoryArg::DevCache => Category::DevCache,
+            CategoryArg::AppCache => Category::AppCache,
+            CategoryArg::AppLeftover => Category::AppLeftover,
+        }
+    }
+
+    /// Every selectable category, in catalog order.
+    pub fn all() -> Vec<CategoryArg> {
+        vec![
+            CategoryArg::Temp,
+            CategoryArg::BrowserCache,
+            CategoryArg::DevCache,
+            CategoryArg::AppCache,
+            CategoryArg::AppLeftover,
+        ]
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "rusty-cleaner",
@@ -26,36 +68,19 @@ pub enum Command {
         #[arg(long)]
         log: Option<PathBuf>,
     },
-    /// Find large or old files under a chosen path (report only)
-    Find {
-        /// Folder or file to scan
-        #[arg(long)]
-        path: PathBuf,
-        /// Only files modified more than this ago (e.g. 180d, 2w, 1y)
-        #[arg(long)]
-        older_than: Option<String>,
-        /// Only files of this size or larger (e.g. 500MB, 1GB)
-        #[arg(long)]
-        min_size: Option<String>,
-        #[arg(long, value_enum, default_value_t = Format::Table)]
-        format: Format,
-        /// Report output file (JSON or HTML)
-        #[arg(long)]
-        output: Option<PathBuf>,
-        /// Paths to exclude from the report (repeatable)
-        #[arg(long = "exclude", value_name = "RUTA")]
-        excludes: Vec<String>,
-    },
     /// Paths that are never suggested (priority over any rule)
     Whitelist {
         #[command(subcommand)]
         action: WlAction,
     },
-    /// Read-only scan of known locations
+    /// Read-only scan of known locations and chosen categories
     Scan {
-        /// Catalog application (e.g. "cursor"). If absent, scans all.
+        /// Catalog application (e.g. "cursor"); only applies to restos
         #[arg(long)]
         app: Option<String>,
+        /// Trash categories to scan (repeatable; default: all)
+        #[arg(long, value_enum, value_name = "CATEGORIA")]
+        category: Vec<CategoryArg>,
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
         /// Report output file (JSON or HTML)
@@ -64,7 +89,7 @@ pub enum Command {
         /// Paths to exclude from the report (repeatable). Neither scanned nor listed.
         #[arg(long = "exclude", value_name = "RUTA")]
         excludes: Vec<String>,
-        /// Enables deep footprint analysis (read-only, not cleanable)
+        /// Alias of `--category app-leftover` (kept for compatibility)
         #[arg(long)]
         deep: bool,
     },

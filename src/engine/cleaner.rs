@@ -88,15 +88,18 @@ pub fn move_to_trash(
 mod tests {
     use super::*;
     use crate::ports::trash::FakeTrash;
+    use std::time::SystemTime;
     use tempfile::TempDir;
 
     fn finding(path: &Path, kind: Kind) -> Finding {
         Finding {
             rule_id: "test".into(),
             app: "test".into(),
+            category: None,
             path: path.display().to_string(),
             kind,
             size_bytes: 10,
+            review: false,
             modified: None,
         }
     }
@@ -159,6 +162,107 @@ mod tests {
         assert_eq!(bytes, 20);
         assert!(errors.is_empty());
         assert_eq!(trash.deleted().len(), 2);
+    }
+
+    #[test]
+    fn full_flow_scan_select_clean_log_with_whitelist() {
+        use crate::domain::rule::Category;
+        use crate::domain::rule::{DeepRule, Rule};
+        use crate::engine::scanner;
+
+        let tmp = TempDir::new().unwrap();
+        let vars = std::collections::BTreeMap::from([
+            ("TEMP".to_string(), tmp.path().display().to_string()),
+            ("LOCALAPPDATA".to_string(), tmp.path().display().to_string()),
+        ]);
+        let rule = |id: &str, category: Category, paths: &[&str]| Rule {
+            id: id.into(),
+            app: "test".into(),
+            category,
+            description: "prueba".into(),
+            justify: "prueba".into(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            risk: crate::domain::rule::Risk::Low,
+            min_age: None,
+            deep: DeepRule::default(),
+            special: None,
+        };
+
+        // "Scan": several categories at once, one of them whitelisted.
+        let temp_file = tmp.path().join("basura.tmp");
+        fs::write(&temp_file, "x").unwrap();
+        let npm = tmp.path().join("npm-cache");
+        fs::create_dir_all(&npm).unwrap();
+        fs::write(npm.join("pkg.tgz"), "x").unwrap();
+        let browser = tmp.path().join("navegador/Cache");
+        fs::create_dir_all(&browser).unwrap();
+        fs::write(browser.join("f"), "x").unwrap();
+        let wl_path = tmp.path().join("npm-cache");
+
+        let rules = vec![
+            rule("test-temp", Category::Temp, &["%TEMP%/*.tmp"]),
+            rule(
+                "test-dev",
+                Category::DevCache,
+                &["%LOCALAPPDATA%/npm-cache"],
+            ),
+            rule(
+                "test-browser",
+                Category::BrowserCache,
+                &["%LOCALAPPDATA%/navegador/*"],
+            ),
+        ];
+        let context = scanner::ScanContext {
+            vars: &vars,
+            now: SystemTime::now(),
+        };
+        let mut warnings = Vec::new();
+        let mut findings = scanner::collect_categories(
+            &context,
+            &rules,
+            &[Category::Temp, Category::DevCache, Category::BrowserCache],
+            &mut warnings,
+        );
+        assert_eq!(findings.len(), 3, "warnings: {warnings:?}");
+
+        // The whitelist wins over any rule, in every category.
+        let whitelisted = vec![wl_path.display().to_string()];
+        findings.retain(|f| !is_excluded(&f.path, &whitelisted));
+        assert_eq!(findings.len(), 2);
+
+        // Selection + confirmation: revalidate and move with FakeTrash.
+        let roots = vec![tmp.path().to_path_buf()];
+        let (valid, rejected) = revalidate(&findings, &roots, &whitelisted);
+        assert_eq!(valid.len(), 2);
+        assert!(rejected.is_empty());
+
+        let trash = FakeTrash::default();
+        let (moved, bytes, errors) = move_to_trash(&valid, &trash);
+        assert_eq!(moved.len(), 2);
+        assert_eq!(bytes, 2);
+        assert!(errors.is_empty());
+        assert!(trash.deleted().iter().any(|p| p.ends_with("basura.tmp")));
+
+        // Log next to the "report".
+        let log = crate::domain::cleaning::CleanLog {
+            schema_version: 1,
+            from: "informe.json".into(),
+            moved_bytes: bytes,
+            results: moved
+                .iter()
+                .map(|path| MoveResult {
+                    path: path.clone(),
+                    status: "moved".into(),
+                    error: None,
+                })
+                .collect(),
+        };
+        let log_path = tmp.path().join("informe.clean.json");
+        let written = crate::storage::report_io::write_log(&log, &log_path).unwrap();
+        assert_eq!(written, log_path);
+        let saved = fs::read_to_string(&log_path).unwrap();
+        assert!(saved.contains("\"moved_bytes\": 2"));
+        assert_eq!(saved.matches("\"status\": \"moved\"").count(), 2);
     }
 
     #[test]

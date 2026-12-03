@@ -1,10 +1,16 @@
-//! Scan view: action bar, app selector and findings table.
+//! Scan view: category checkboxes, action bar, app selector and
+//! findings table grouped with the yellow «revisar» chip.
 
 use eframe::egui;
 
-use crate::gui::state::{App, Tab};
+use crate::domain::rule::Category;
+use crate::gui::state::App;
 use crate::gui::theme::{self, DANGER, SUNKEN_BG, TEXT};
+
 use crate::gui::widgets;
+
+/// Yellow of the «revisar» chip (classic Win98 warning tone).
+const REVIEW_YELLOW: egui::Color32 = egui::Color32::from_rgb(0xB8, 0x86, 0x00);
 
 pub fn toolbar(app: &mut App, ctx: &egui::Context) {
     egui::TopBottomPanel::top("scan_bar")
@@ -20,66 +26,27 @@ pub fn toolbar(app: &mut App, ctx: &egui::Context) {
                         app.start_scan(ctx);
                     }
                     ui.separator();
-                    ui.label("App:");
-                    let current = app.selected_app.clone().unwrap_or_else(|| "todas".into());
-                    let (toggled, rect, btn_hovered) =
-                        widgets::combo_button98(ui, &current, app.combo_open);
-                    if toggled {
-                        app.combo_open = !app.combo_open;
-                    }
-                    if app.combo_open {
-                        combo_popup(app, ctx, rect, btn_hovered);
+                    ui.label("Categorías:");
+                    for category in [
+                        Category::Temp,
+                        Category::BrowserCache,
+                        Category::DevCache,
+                        Category::AppCache,
+                        Category::AppLeftover,
+                    ] {
+                        let label = crate::presentation::labels::category_label(Some(category));
+                        let mut on = app.categories.contains(&category);
+                        if ui.checkbox(&mut on, label).changed() {
+                            if on {
+                                app.categories.insert(category);
+                            } else {
+                                app.categories.remove(&category);
+                            }
+                        }
                     }
                 });
             });
         });
-}
-
-/// Win98 dropdown for the app selector.
-pub(super) fn combo_popup(
-    app: &mut App,
-    ctx: &egui::Context,
-    btn_rect: egui::Rect,
-    btn_hovered: bool,
-) {
-    let mut changed = false;
-    let mut closed = false;
-
-    let area = egui::Area::new(egui::Id::new("app_combo_popup"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(btn_rect.left(), btn_rect.bottom() + 1.0));
-    let popup_hovered = area
-        .show(ctx, |ui| {
-            theme::sunken(ui, SUNKEN_BG, false, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                // fixed width: without it, egui stretches the free area
-                let row_width = btn_rect.width().max(160.0) - 22.0;
-                ui.set_min_width(row_width);
-                let mut options: Vec<Option<String>> = vec![None];
-                options.extend(app.apps.iter().cloned().map(Some));
-                for option in options {
-                    let label = option.clone().unwrap_or_else(|| "todas".into());
-                    let selected = option == app.selected_app;
-                    if widgets::combo_row(ui, row_width, &label, selected) {
-                        app.selected_app = option.clone();
-                        changed = true;
-                    }
-                }
-            });
-        })
-        .response
-        .hovered();
-
-    let any_click = ctx.input(|i| i.pointer.any_click());
-    let pointer = ctx.input(|i| i.pointer.latest_pos());
-    let inside_btn = pointer.map(|p| btn_rect.contains(p)).unwrap_or(false);
-    if any_click && !popup_hovered && !btn_hovered && !inside_btn {
-        closed = true;
-    }
-
-    if changed || closed {
-        app.combo_open = false;
-    }
 }
 
 pub fn findings(app: &mut App, ui: &mut egui::Ui) {
@@ -88,41 +55,140 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     if app.findings.is_empty() {
-        widgets::hint(
-            ui,
-            match app.tab {
-                Tab::Scan => "Pulsa «Escanear» para analizar las ubicaciones del catálogo.",
-                _ => "Elige carpeta, filtros opcionales y pulsa «Buscar».",
-            },
-        );
+        widgets::hint(ui, "Marca categorías y pulsa «Escanear» para analizarlas.");
         return;
     }
 
     actions_row(app, ui);
     ui.add_space(8.0);
     theme::sunken(ui, SUNKEN_BG, true, |ui| {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("tabla")
-                .spacing([10.0, 3.0])
-                .show(ui, |ui| {
-                    ui.strong("✔");
-                    ui.strong("Origen");
-                    ui.strong("Tipo");
-                    ui.strong("Tamaño");
-                    ui.strong("Modificado");
-                    ui.strong("Ruta");
-                    ui.end_row();
-                    for i in 0..app.findings.len() {
-                        ui.checkbox(&mut app.checked[i], "");
-                        ui.label(&app.findings[i].rule_id);
-                        ui.label(kind_label(app.findings[i].kind));
-                        ui.label(crate::util::human(app.findings[i].size_bytes));
-                        ui.label(modified_label(app.findings[i].modified));
-                        ui.label(&app.findings[i].path);
-                        ui.end_row();
-                    }
+        const ROW_H: f32 = 20.0;
+        const CHECK_W: f32 = 24.0;
+        const CATEGORY_W: f32 = 140.0;
+        const KIND_W: f32 = 70.0;
+        const SIZE_W: f32 = 80.0;
+        const MODIFIED_W: f32 = 115.0;
+        const CHIP_W: f32 = 130.0;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Manual rows instead of a Grid: a row that is
+                // checked gets a light gray band painted before its
+                // cells.
+                let path_w = (ui.available_width()
+                    - CHECK_W
+                    - CATEGORY_W
+                    - KIND_W
+                    - SIZE_W
+                    - MODIFIED_W
+                    - CHIP_W)
+                    .max(120.0);
+
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.horizontal(|ui| {
+                    header_cell(ui, CHECK_W, "✔");
+                    header_cell(ui, CATEGORY_W, "Categoría");
+                    header_cell(ui, KIND_W, "Tipo");
+                    header_cell(ui, SIZE_W, "Tamaño");
+                    header_cell(ui, MODIFIED_W, "Modificado");
+                    header_cell(ui, path_w, "Ruta");
+                    header_cell(ui, CHIP_W, "Aviso");
                 });
-        });
+
+                for i in 0..app.findings.len() {
+                    let cursor = ui.cursor();
+                    let row_rect = egui::Rect::from_min_max(
+                        egui::pos2(cursor.left(), cursor.top()),
+                        egui::pos2(cursor.left() + ui.available_width(), cursor.top() + ROW_H),
+                    );
+                    if app.checked[i] {
+                        ui.painter().rect_filled(row_rect, 0.0, theme::LIGHT_FACE);
+                    }
+
+                    let finding = &app.findings[i];
+                    let row_ui = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        cell(ui, CHECK_W, ROW_H, |ui| {
+                            ui.checkbox(&mut app.checked[i], "");
+                        });
+                        cell(ui, CATEGORY_W, ROW_H, |ui| {
+                            ui.label(crate::presentation::labels::category_label(
+                                finding.category,
+                            ));
+                        });
+                        cell(ui, KIND_W, ROW_H, |ui| {
+                            ui.label(crate::presentation::labels::kind_label(finding.kind));
+                        });
+                        cell(ui, SIZE_W, ROW_H, |ui| {
+                            ui.label(crate::util::human(finding.size_bytes));
+                        });
+                        cell(ui, MODIFIED_W, ROW_H, |ui| {
+                            ui.label(crate::presentation::labels::modified_label(
+                                finding.modified,
+                            ));
+                        });
+                        cell(ui, path_w, ROW_H, |ui| {
+                            // Truncated; egui shows the full path on hover.
+                            ui.add(egui::Label::new(&finding.path).truncate());
+                        });
+                        cell(ui, CHIP_W, ROW_H, |ui| {
+                            if finding.review {
+                                ui.label(
+                                    egui::RichText::new("Grande (> 2 GB)").color(REVIEW_YELLOW),
+                                )
+                                .on_hover_text(REVIEW_EXPLANATION);
+                            }
+                        });
+                    });
+
+                    // The whole row toggles the checkbox. Registered
+                    // after the cells so it is on top, but starting
+                    // right of the checkbox cell, which keeps owning
+                    // its own clicks.
+                    let row_rect = row_ui.response.rect;
+                    let hit_rect = egui::Rect::from_min_max(
+                        egui::pos2(row_rect.left() + CHECK_W, row_rect.top()),
+                        egui::pos2(row_rect.right(), row_rect.bottom()),
+                    );
+                    let row = ui.interact(
+                        hit_rect,
+                        egui::Id::new(("finding-row", i)),
+                        egui::Sense::click(),
+                    );
+                    if row.clicked() {
+                        app.checked[i] = !app.checked[i];
+                    }
+                    if row.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
+            });
+    });
+}
+
+/// What the «Grande» chip means, shown as a tooltip in the GUI.
+const REVIEW_EXPLANATION: &str = "La carpeta supera 2 GB. Se lista para que tú decidas: nunca se marca sola. Revisa su contenido antes de limpiarla.";
+
+/// One fixed-width, left-aligned table cell of one row height.
+fn cell(ui: &mut egui::Ui, width: f32, height: f32, content: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            // egui advances the cursor by the content size, not by the
+            // requested width; pin the cell to its full width so every
+            // column starts exactly where the header does.
+            ui.set_min_width(width);
+            ui.set_min_height(height);
+            content(ui);
+        },
+    );
+}
+
+fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
+    cell(ui, width, 20.0, |ui| {
+        ui.label(egui::RichText::new(text).strong());
     });
 }
 
@@ -148,20 +214,4 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     });
-}
-
-fn kind_label(kind: crate::domain::finding::Kind) -> &'static str {
-    match kind {
-        crate::domain::finding::Kind::Directory => "carpeta",
-        crate::domain::finding::Kind::File => "archivo",
-    }
-}
-
-fn modified_label(modified: Option<std::time::SystemTime>) -> String {
-    modified
-        .map(|t| {
-            let dt: chrono::DateTime<chrono::Local> = t.into();
-            dt.format("%Y-%m-%d %H:%M").to_string()
-        })
-        .unwrap_or_else(|| "-".into())
 }

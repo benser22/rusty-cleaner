@@ -2,7 +2,7 @@
 
 # 🧹 rusty-cleaner
 
-**Detecta y limpia restos de aplicaciones en Windows — con la seguridad que esperas de una herramienta seria y el encanto de un Windows 98.**
+**Detecta y limpia restos de aplicaciones en Windows — con la seguridad que esperas de una herramienta seria y el encanto de lo retro.**
 
 [![Release](https://img.shields.io/badge/release-descargar-blue)](../../releases)
 [![License](https://img.shields.io/badge/licencia-MIT-green)](LICENSE)
@@ -15,9 +15,9 @@
 ## ¿Para quién es?
 
 ¿Desinstalaste una app hace meses y sus carpetas siguen ocupando GB en tu disco?
-¿Descargas olvidadas, archivos gigantes que ni recuerdas? `rusty-cleaner` las
-encuentra, te muestra exactamente qué es cada cosa, y **solo borra lo que tú
-apruebas, y siempre a la Papelera**.
+¿Caches gigantes que se regeneran solas? `Rusty-Cleaner` las encuentra, te
+muestra exactamente qué es cada cosa, y **solo borra lo que tú apruebas, y
+siempre a la Papelera**.
 
 > 🔒 **Primero informar, después decidir.** Por defecto la app no toca nada.
 > No hay borrado permanente. Cada limpieza queda registrada en un informe.
@@ -35,7 +35,7 @@ apruebas, y siempre a la Papelera**.
 
 Ventana directa, sin menús enrevesados:
 
-- **Escanea** las ubicaciones conocidas de tus apps (Cursor, Kiro, Windsurf, Discord, Slack, Notion, Postman, Claude, Ollama, JetBrains, Docker).
+- **Escanea por categorías**: temporales, caches de navegador, caches de desarrollo, caches de apps y restos de apps (Cursor, Kiro, Windsurf, Discord, Slack, Notion, Postman, Claude, Ollama, JetBrains, Docker…).
 - Ve tamaño, tipo y fecha de cada resto, con explicación de por qué aparece.
 - **Limpieza asistida**: eliges los elementos, confirmas, y van a la Papelera.
 - **Informe HTML** exportable con un clic.
@@ -43,14 +43,14 @@ Ventana directa, sin menús enrevesados:
 - Modo consola completo para quien prefiera scripting:
 
 ```powershell
-rusty-cleaner scan --app kiro --format json --output informe.json
-rusty-cleaner find --path C:\Users\tu\Downloads --min-size 500MB
+rusty-cleaner scan --category temp --category browser-cache
+rusty-cleaner scan --format json --output informe.json
 rusty-cleaner clean --from informe.json
 ```
 
 ## Seguridad, en detalle
 
-- `scan` y `find` son **solo lectura**.
+- `scan` es **solo lectura**.
 - La limpieza **solo acepta rutas dentro de tu perfil de usuario**; el sistema y
   otros usuarios quedan fuera de alcance por diseño.
 - Nunca se siguen enlaces simbólicos.
@@ -72,9 +72,8 @@ cargo build --release
 
 - [x] Motor de reglas y escaneo de solo lectura
 - [x] Limpieza reversible a la Papelera con confirmación
-- [x] Interfaz gráfica estilo Windows 98
+- [x] Interfaz gráfica estilo retro
 - [x] Whitelist persistente
-- [ ] Distribución vía winget
 
 ## Licencia
 

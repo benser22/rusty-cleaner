@@ -1,5 +1,12 @@
 //! Binary entry point: only parses arguments and dispatches.
 //! All logic lives in the `rusty_cleaner` library.
+//!
+//! GUI subsystem: double-clicking the exe opens no console window (Windows
+//! Terminal also ignores `ShowWindow(SW_HIDE)` on consoles, so hiding was
+//! not an option). The CLI regains its output through `reattach_console`.
+
+// GUI subsystem: no console is allocated for this process on launch.
+#![windows_subsystem = "windows"]
 
 use clap::Parser as _;
 
@@ -8,6 +15,7 @@ use rusty_cleaner::cli::commands;
 use rusty_cleaner::gui;
 
 fn main() {
+    reattach_console();
     let cli = Cli::parse();
     match cli.command {
         // No subcommand: open the GUI (also on double-click of the exe)
@@ -25,24 +33,96 @@ fn main() {
         }
         Some(Command::Scan {
             app,
+            category,
             format,
             output,
             excludes,
             deep,
         }) => {
-            if deep {
-                commands::scan::run_deep(app, format, output, excludes);
-            } else {
-                commands::scan::run(app, format, output, excludes);
-            }
+            commands::scan::run(app, category, format, output, excludes, deep);
         }
-        Some(Command::Find {
-            path,
-            older_than,
-            min_size,
-            format,
-            output,
-            excludes,
-        }) => commands::find::run(path, older_than, min_size, format, output, excludes),
     }
 }
+
+/// Wire stdin/stdout/stderr up to the terminal that launched this
+/// GUI-subsystem executable, so `rusty-cleaner scan ...` prints normally.
+/// No-op when double-clicked (no parent console to attach to) or when the
+/// output is already connected (redirected to a file or pipe), preserving
+/// `rusty-cleaner scan > salida.txt`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn reattach_console() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    // Only CLI invocations carry arguments; a bare double-click launch must
+    // not attach, because a process attached to a console is killed when
+    // that console window closes (CTRL_CLOSE_EVENT).
+    if std::env::args_os().count() <= 1 {
+        return;
+    }
+
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(handle_id: u32) -> isize;
+        fn SetStdHandle(handle_id: u32, handle: isize) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+    }
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    // CONIN$ and CONOUT$ name the active console device.
+    let wide = |text: &str| -> Vec<u16> { OsStr::new(text).encode_wide().chain(Some(0)).collect() };
+
+    unsafe {
+        // Already connected: don't touch the handles.
+        let existing = GetStdHandle(STD_OUTPUT_HANDLE);
+        if existing != 0 && existing != INVALID_HANDLE_VALUE {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return; // double-clicked: no parent console
+        }
+        let conout = CreateFileW(
+            wide("CONOUT$").as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        SetStdHandle(STD_OUTPUT_HANDLE, conout);
+        SetStdHandle(STD_ERROR_HANDLE, conout);
+        let conin = CreateFileW(
+            wide("CONIN$").as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        SetStdHandle(STD_INPUT_HANDLE, conin);
+    }
+}
+
+#[cfg(not(windows))]
+fn reattach_console() {}
