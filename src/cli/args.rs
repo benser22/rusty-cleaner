@@ -48,7 +48,7 @@ impl CategoryArg {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "rusty-cleaner",
+    name = "Rusty-Cleaner",
     version,
     about = "Detecta restos y archivos prescindibles. Por defecto solo analiza y reporta."
 )]
