@@ -1,0 +1,179 @@
+//! Win98 controls hand-painted over egui's `Painter`.
+//! Pure painting: none of them knows the application state.
+
+use eframe::egui;
+
+use crate::gui::theme::{
+    self, BEVEL_DARK, BEVEL_LIGHT, BODY_FONT, DISABLED, LIGHT_FACE, PANEL_BG, SMALL_FONT,
+    SUNKEN_BG, TEXT, TITLE_BG, WIN_BG,
+};
+
+/// Windows 98-style beveled box: two bevel pixels per side.
+/// `sunken` = pressed or inner panel.
+pub fn paint98_box(ui: &egui::Ui, rect: egui::Rect, sunken: bool, face: egui::Color32) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, face);
+    let (outer_light, inner_light, outer_dark, inner_dark) = if sunken {
+        (BEVEL_DARK, BEVEL_DARK, BEVEL_LIGHT, BEVEL_LIGHT)
+    } else {
+        (LIGHT_FACE, BEVEL_LIGHT, egui::Color32::BLACK, BEVEL_DARK)
+    };
+    let (l, t, r, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    // top-left side: outer + inner border
+    painter.line_segment(
+        [egui::pos2(l, t), egui::pos2(r, t)],
+        egui::Stroke::new(1.0_f32, outer_light),
+    );
+    painter.line_segment(
+        [egui::pos2(l, t + 1.0), egui::pos2(r, t + 1.0)],
+        egui::Stroke::new(1.0_f32, inner_light),
+    );
+    painter.line_segment(
+        [egui::pos2(l, t), egui::pos2(l, b)],
+        egui::Stroke::new(1.0_f32, outer_light),
+    );
+    painter.line_segment(
+        [egui::pos2(l + 1.0, t), egui::pos2(l + 1.0, b)],
+        egui::Stroke::new(1.0_f32, inner_light),
+    );
+    // bottom-right side: inner + outer border
+    painter.line_segment(
+        [egui::pos2(l, b - 2.0), egui::pos2(r, b - 2.0)],
+        egui::Stroke::new(1.0_f32, inner_dark),
+    );
+    painter.line_segment(
+        [egui::pos2(l, b - 1.0), egui::pos2(r, b - 1.0)],
+        egui::Stroke::new(1.0_f32, outer_dark),
+    );
+    painter.line_segment(
+        [egui::pos2(r - 2.0, t), egui::pos2(r - 2.0, b)],
+        egui::Stroke::new(1.0_f32, inner_dark),
+    );
+    painter.line_segment(
+        [egui::pos2(r - 1.0, t), egui::pos2(r - 1.0, b)],
+        egui::Stroke::new(1.0_f32, outer_dark),
+    );
+}
+
+/// Win98 button with a real bevel. Returns true when pressed.
+pub fn button98(ui: &mut egui::Ui, text: &str, min_size: egui::Vec2, enabled: bool) -> bool {
+    button98_colored(ui, text, min_size, enabled, TEXT)
+}
+
+/// Like `button98`, but with its own text color (e.g. a warning).
+pub fn button98_colored(
+    ui: &mut egui::Ui,
+    text: &str,
+    min_size: egui::Vec2,
+    enabled: bool,
+    text_color: egui::Color32,
+) -> bool {
+    button98_face(ui, text, min_size, enabled, WIN_BG, text_color)
+}
+
+/// Beveled button with a selectable face (for active tabs).
+pub fn button98_face(
+    ui: &mut egui::Ui,
+    text: &str,
+    min_size: egui::Vec2,
+    enabled: bool,
+    face_override: egui::Color32,
+    text_color: egui::Color32,
+) -> bool {
+    let font = egui::FontId::proportional(BODY_FONT);
+    let text_size = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, TEXT)
+        .size();
+    let desired = egui::vec2(
+        min_size.x.max(text_size.x + 20.0),
+        min_size.y.max(text_size.y + 10.0),
+    );
+    let (rect, response) = ui.allocate_at_least(desired, egui::Sense::click());
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let face = if !enabled {
+        PANEL_BG
+    } else if pressed {
+        egui::Color32::from_rgb(0xB4, 0xB4, 0xB4)
+    } else if response.hovered() && face_override == WIN_BG {
+        egui::Color32::from_rgb(0xD4, 0xD0, 0xC8)
+    } else {
+        face_override
+    };
+    paint98_box(ui, rect, pressed, face);
+    let color = if enabled { text_color } else { DISABLED };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(BODY_FONT),
+        color,
+    );
+    enabled && response.clicked()
+}
+
+/// Win98 combo button. Returns (pressed, rect, hovered).
+pub fn combo_button98(ui: &mut egui::Ui, text: &str, open: bool) -> (bool, egui::Rect, bool) {
+    let font = egui::FontId::proportional(BODY_FONT);
+    let text_size = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), TEXT)
+        .size();
+    let desired = egui::vec2((text_size.x + 44.0).max(160.0), 24.0);
+    let (rect, response) = ui.allocate_at_least(desired, egui::Sense::click());
+    let pressed = response.is_pointer_button_down_on() || (open && response.hovered());
+    paint98_box(ui, rect, pressed, WIN_BG);
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        font,
+        TEXT,
+    );
+    // classic arrow at the far right
+    let ax = rect.right() - 12.0;
+    let ay = rect.center().y;
+    let arrow = [
+        egui::pos2(ax - 4.0, ay - 2.0),
+        egui::pos2(ax + 4.0, ay - 2.0),
+        egui::pos2(ax, ay + 3.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        arrow.to_vec(),
+        TEXT,
+        egui::Stroke::NONE,
+    ));
+    (response.clicked(), rect, response.hovered())
+}
+
+/// Dropdown row. `selected` marks the active option; hover
+/// highlight is computed here. Returns true when pressed.
+pub fn combo_row(ui: &mut egui::Ui, width: f32, label: &str, selected: bool) -> bool {
+    let (row, response) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::click());
+    let highlighted = selected || response.hovered();
+    let face = if highlighted { TITLE_BG } else { SUNKEN_BG };
+    ui.painter().rect_filled(row, 0.0, face);
+    ui.painter().text(
+        egui::pos2(row.left() + 4.0, row.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(SMALL_FONT),
+        if highlighted { BEVEL_LIGHT } else { TEXT },
+    );
+    response.clicked()
+}
+
+/// Informative text without a box, for empty states.
+pub fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(text).color(TEXT));
+    ui.add_space(8.0);
+}
+
+/// Informative text no longer used directly; reserved in case
+/// tooltips are added with the same typography.
+#[allow(dead_code)]
+pub fn body_font() -> egui::FontId {
+    egui::FontId::proportional(theme::BODY_FONT)
+}
