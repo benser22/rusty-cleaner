@@ -9,7 +9,7 @@ use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
 use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
-use crate::engine::{cleaner, deep, safety, scanner};
+use crate::engine::{cleaner, deep, discovery, inventory, safety, scanner};
 use crate::ports::{env, trash::SystemTrash};
 use crate::storage::whitelist;
 use crate::util;
@@ -274,6 +274,12 @@ impl App {
                     &shallow,
                     &mut warnings,
                 ));
+                // Generic cache discovery: only with the app caches
+                // category selected.
+                if shallow.contains(&Category::AppCache) {
+                    let inventory = inventory::collect(&vars);
+                    findings.extend(discovery::caches::scan(&context, &inventory, &mut warnings));
+                }
             }
 
             // Restos of apps: the deep footprint engine; only orphans

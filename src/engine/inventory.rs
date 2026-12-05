@@ -82,19 +82,30 @@ impl Inventory {
     /// True if a name or a path belongs to an installed app. Used later by
     /// discovery to separate leftovers from live apps.
     pub fn is_installed(&self, needle: &str) -> bool {
+        self.locate(needle).is_some()
+    }
+
+    /// True if the app matching this name (or path) has a running process.
+    pub fn is_running(&self, needle: &str) -> bool {
+        self.locate(needle)
+            .is_some_and(|index| self.apps[index].running)
+    }
+
+    /// Index of the app matching a name or a path, if any.
+    fn locate(&self, needle: &str) -> Option<usize> {
         let trimmed = needle.trim();
         if trimmed.is_empty() {
-            return false;
+            return None;
         }
         if looks_like_path(trimmed) {
             let path = Path::new(trimmed);
-            return self.apps.iter().any(|app| app_matches_path(app, path));
+            return self.apps.iter().position(|app| app_matches_path(app, path));
         }
         let normalized = normalize_name(trimmed);
         if normalized.is_empty() {
-            return false;
+            return None;
         }
-        self.apps.iter().any(|app| {
+        self.apps.iter().position(|app| {
             app.normalized == normalized
                 || (normalized.len() >= 4
                     && (app.normalized.contains(&normalized)
@@ -508,5 +519,25 @@ mod tests {
     fn empty_names_are_dropped() {
         let inventory = Inventory::build(vec![record("(...)", AppSource::Registry)]);
         assert!(inventory.apps.is_empty());
+    }
+
+    #[test]
+    fn is_running_only_matches_apps_with_a_process() {
+        let inventory = Inventory::build(vec![
+            registry(
+                "Acme Suite",
+                r"C:\Program Files\Acme",
+                r"C:\Program Files\Acme\acme.exe",
+            ),
+            AppRecord {
+                name: "runner".into(),
+                version: None,
+                install_location: None,
+                executable: None,
+                source: AppSource::Process,
+            },
+        ]);
+        assert!(inventory.is_running("runner"));
+        assert!(!inventory.is_running("acme suite"));
     }
 }

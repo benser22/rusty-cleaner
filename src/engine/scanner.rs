@@ -325,30 +325,7 @@ fn stale_target(ctx: &ScanContext<'_>, rule: &Rule, target_dir: &Path) -> Option
 /// `None` with empty warnings means "does not exist": normal absence.
 /// Blocked entries surface as warnings instead of findings.
 pub fn collect(rule: &Rule, base: &Path, warnings: &mut Vec<String>) -> Option<Finding> {
-    let meta = match fs::symlink_metadata(base) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            warnings.push(format!("{}: {}", base.display(), e));
-            return None;
-        }
-    };
-
-    if meta.file_type().is_symlink() {
-        warnings.push(format!("{}: es un enlace, se ignora", base.display()));
-        return None;
-    }
-
-    let kind = if meta.is_dir() {
-        Kind::Directory
-    } else {
-        Kind::File
-    };
-
-    let (size_bytes, modified) = match kind {
-        Kind::File => (meta.len(), meta.modified().ok()),
-        Kind::Directory => walk(base, warnings, 0).unwrap_or((0, meta.modified().ok())),
-    };
+    let (kind, size_bytes, modified) = measure(base, warnings)?;
 
     let mut finding = Finding {
         rule_id: rule.id.clone(),
@@ -363,6 +340,37 @@ pub fn collect(rule: &Rule, base: &Path, warnings: &mut Vec<String>) -> Option<F
     };
     finding.assessment = Some(score::assess_fixed(rule, &finding));
     Some(finding)
+}
+
+/// Measures one path read-only: kind, recursive size and last
+/// modification. Shared by the catalog and the discovery engines.
+/// `None` with empty warnings means "does not exist": normal absence.
+pub fn measure(path: &Path, warnings: &mut Vec<String>) -> Option<(Kind, u64, Option<SystemTime>)> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            warnings.push(format!("{}: {}", path.display(), e));
+            return None;
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        warnings.push(format!("{}: es un enlace, se ignora", path.display()));
+        return None;
+    }
+
+    let kind = if meta.is_dir() {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+
+    let (size_bytes, modified) = match kind {
+        Kind::File => (meta.len(), meta.modified().ok()),
+        Kind::Directory => walk(path, warnings, 0).unwrap_or((0, meta.modified().ok())),
+    };
+    Some((kind, size_bytes, modified))
 }
 
 /// True when the size crosses the review threshold (2 GB).

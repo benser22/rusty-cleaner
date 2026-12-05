@@ -1,0 +1,5 @@
+//! Generic discovery engines: they find junk no catalog rule names.
+//! Every engine is read-only and returns plain `Finding`s whose
+//! assessment never reaches `Safe`.
+
+pub mod caches;

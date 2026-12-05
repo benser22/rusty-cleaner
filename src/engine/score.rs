@@ -240,17 +240,24 @@ pub fn assess_orphan(finding: &Finding, confidence: Confidence, witnesses: u8) -
 }
 
 /// Assessment of a generic discovery candidate. It never returns `Safe`.
-pub fn assess_generic(_finding: &Finding, signals: &[Signal]) -> Assessment {
-    let veto = signals.iter().any(|signal| {
-        matches!(
-            signal,
-            Signal::UserContent | Signal::Credentials | Signal::ProjectOrSave | Signal::VirtualDisk
-        )
-    });
+/// The hard vetoes of the path apply here, so callers only pass the
+/// signals of their own evidence.
+pub fn assess_generic(finding: &Finding, signals: &[Signal]) -> Assessment {
+    let forbidden = protect::is_forbidden(&finding.path);
+    let veto = forbidden.is_some()
+        || signals.iter().any(|signal| {
+            matches!(
+                signal,
+                Signal::UserContent
+                    | Signal::Credentials
+                    | Signal::ProjectOrSave
+                    | Signal::VirtualDisk
+            )
+        });
     let score: i16 = signals.iter().map(|signal| weight(*signal)).sum();
     let recommendation = generic_recommendation(score, veto);
 
-    let reasons = signals
+    let mut reasons: Vec<Reason> = signals
         .iter()
         .map(|signal| Reason {
             code: *signal,
@@ -258,6 +265,13 @@ pub fn assess_generic(_finding: &Finding, signals: &[Signal]) -> Assessment {
             weight: weight(*signal),
         })
         .collect();
+    if let Some(reason) = forbidden {
+        reasons.push(Reason {
+            code: Signal::UserContent,
+            detail: format!("Veto duro: {reason}."),
+            weight: 0,
+        });
+    }
 
     Assessment {
         recommendation,
@@ -446,6 +460,18 @@ mod tests {
     fn generic_veto_returns_keep() {
         let assessment = assess_generic(&finding(1), &[Signal::KnownCache, Signal::VirtualDisk]);
         assert_eq!(assessment.recommendation, Recommendation::Keep);
+    }
+
+    #[test]
+    fn forbidden_path_is_a_veto_on_its_own() {
+        let mut protected = finding(1);
+        protected.path = r"C:\Users\ana\Documents\app\Cache".into();
+        let assessment = assess_generic(&protected, &[Signal::KnownCache]);
+        assert_eq!(assessment.recommendation, Recommendation::Keep);
+        assert!(assessment
+            .reasons
+            .iter()
+            .any(|reason| reason.code == Signal::UserContent));
     }
 
     #[test]
