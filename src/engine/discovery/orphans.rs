@@ -31,7 +31,7 @@ const ROOT_PATTERNS: &[&str] = &[
 
 const PROFILE_PATTERN: &str = "%USERPROFILE%";
 
-/// Shared vendor roots: not one app, catalog territory.
+/// Shared vendor and system roots: not one app, catalog territory.
 const SHARED_ROOTS: &[&str] = &[
     "microsoft",
     "windows",
@@ -39,7 +39,43 @@ const SHARED_ROOTS: &[&str] = &[
     "programs",
     "common files",
     "systemtemp",
+    // Windows Update and installer roots under %PROGRAMDATA%.
+    "softwaredistribution",
+    "package cache",
+    "usoprivate",
+    "usoshared",
+    "whesvc",
+    "ssh",
+    // Shared home roots; catalog rules cover their known caches.
+    ".cache",
+    ".config",
+    ".local",
+    ".npm",
+    ".cargo",
+    ".rustup",
+    ".bun",
+    ".gradle",
+    ".m2",
+    ".nuget",
+    ".vscode",
+    ".vscode-shared",
+    ".android",
+    ".kube",
+    ".docker",
+    ".ssh",
+    ".gnupg",
+    ".git",
 ];
+
+/// Vendor folders with several products under one name. They are not
+/// one app, so the generic walk leaves them to catalog rules.
+fn is_shared_root(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SHARED_ROOTS.contains(&lower.as_str())
+        || lower.starts_with("microsoft ")
+        || lower.starts_with("mozilla-")
+        || lower.starts_with("regid.")
+}
 
 /// Independent witnesses required to report a leftover.
 const MIN_WITNESSES: usize = 2;
@@ -115,11 +151,10 @@ fn app_dirs(root: &Path, dot_only: bool, warnings: &mut Vec<String>) -> Vec<Path
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let lower = name.to_ascii_lowercase();
         if dot_only && !name.starts_with('.') {
             continue;
         }
-        if SHARED_ROOTS.contains(&lower.as_str()) {
+        if is_shared_root(name) {
             continue;
         }
         dirs.push(path);
@@ -391,6 +426,26 @@ mod tests {
         let fx = Fixture::new();
         fx.file(&fx.app("APPDATA", "Microsoft/leftoverapp/data.bin"), b"x");
         fx.file(&fx.app("LOCALAPPDATA", "Packages/app/data.bin"), b"x");
+
+        let findings = fx.scan(vec![]);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn system_and_shared_home_roots_are_skipped() {
+        let fx = Fixture::new();
+        for name in [
+            "SoftwareDistribution",
+            "Package Cache",
+            "USOPrivate",
+            "USOShared",
+            "Whesvc",
+        ] {
+            fx.file(&fx.app("PROGRAMDATA", &format!("{name}/data.bin")), b"x");
+        }
+        for name in [".cache", ".config", ".local", ".ssh"] {
+            fx.file(&fx.app("USERPROFILE", &format!("{name}/data.bin")), b"x");
+        }
 
         let findings = fx.scan(vec![]);
         assert!(findings.is_empty(), "{findings:?}");
