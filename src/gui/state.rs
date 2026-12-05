@@ -109,9 +109,8 @@ impl App {
             Err(_) => Vec::new(),
         };
 
-        let mut categories = BTreeSet::new();
-        categories.insert(Category::Temp);
-        categories.insert(Category::BrowserCache);
+        // No category is preselected: the user chooses what to scan.
+        let categories = BTreeSet::new();
 
         let icon_image =
             egui::ColorImage::from_rgba_unmultiplied([32, 32], &crate::gui::icon_pixels());
