@@ -34,6 +34,11 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
             crate::domain::assessment::Recommendation::Review => ("Revisar", "#b88600"),
             crate::domain::assessment::Recommendation::Keep => ("Conservar", "#a00000"),
         };
+        let path_cell = format!(
+            "{}{}",
+            escape_html(&finding.path),
+            explanation_html(finding)
+        );
         rows.push_str(&format!(
             "<tr><td>{}</td><td><b style=\"color:{}\">{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&finding.rule_id),
@@ -43,7 +48,7 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
             kind,
             human(finding.size_bytes),
             escape_html(&modified),
-            format!("{}{}", escape_html(&finding.path), explanation_html(finding)),
+            path_cell,
             review,
         ));
     }
@@ -188,7 +193,12 @@ fn explanation_html(finding: &Finding) -> String {
     if let Some(command) = &assessment.native_command {
         lines.push(format!("Comando nativo: {command}"));
     }
-    lines.extend(assessment.reasons.iter().map(|reason| reason.detail.clone()));
+    lines.extend(
+        assessment
+            .reasons
+            .iter()
+            .map(|reason| reason.detail.clone()),
+    );
 
     let items: String = lines
         .iter()

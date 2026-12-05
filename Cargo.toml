@@ -23,6 +23,8 @@ eframe = "0.32"
 rfd = "0.18"
 raw-window-handle = "0.6"
 thiserror = "2"
+winreg = "0.56"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -3,6 +3,7 @@
 
 pub mod cleaner;
 pub mod deep;
+pub mod inventory;
 pub mod protect;
 pub mod safety;
 pub mod scanner;

@@ -90,6 +90,17 @@ pub enum Command {
         #[arg(long)]
         log: Option<PathBuf>,
     },
+    /// Read-only inventory of installed applications
+    Apps {
+        #[arg(long, value_enum, default_value_t = AppsFormat::Table)]
+        format: AppsFormat,
+        /// Report output file (JSON or table)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Only list apps with a running process
+        #[arg(long)]
+        running: bool,
+    },
     /// Paths that are never suggested (priority over any rule)
     Whitelist {
         #[command(subcommand)]
@@ -140,6 +151,13 @@ pub enum Format {
     Table,
     Json,
     Html,
+}
+
+/// Formats allowed by the `apps` inventory. HTML is not defined yet.
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum AppsFormat {
+    Table,
+    Json,
 }
 
 #[derive(Subcommand, Debug)]

@@ -78,7 +78,10 @@ fn print_recommendation_totals(findings: &[Finding]) {
     let summary = ReportSummary::from_findings(findings);
     println!("\nEspacio por recomendación:");
     println!("  Seguro (preseleccionable): {}", human(summary.safe.bytes));
-    println!("  Revisar (confirmar antes): {}", human(summary.review.bytes));
+    println!(
+        "  Revisar (confirmar antes): {}",
+        human(summary.review.bytes)
+    );
     println!("  Conservar (no limpiar): {}", human(summary.keep.bytes));
 }
 

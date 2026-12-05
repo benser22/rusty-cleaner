@@ -28,6 +28,17 @@ fn main() {
         Some(Command::Whitelist { action }) => {
             std::process::exit(commands::whitelist::run(action));
         }
+        Some(Command::Apps {
+            format,
+            output,
+            running,
+        }) => {
+            std::process::exit(commands::apps::run(commands::apps::Options {
+                format,
+                output,
+                running,
+            }));
+        }
         Some(Command::Clean { from, log }) => {
             std::process::exit(commands::clean::run(&from, log));
         }
