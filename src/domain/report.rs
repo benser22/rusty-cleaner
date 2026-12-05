@@ -53,7 +53,7 @@ impl ScanReport {
         findings: Vec<Finding>,
         warnings: Vec<String>,
     ) -> Self {
-        let summary = summarize(&findings);
+        let summary = ReportSummary::from_findings(&findings);
         let protected = findings
             .iter()
             .filter(|finding| finding.recommendation() == Recommendation::Keep)
@@ -71,28 +71,41 @@ impl ScanReport {
     }
 }
 
-fn summarize(findings: &[Finding]) -> ReportSummary {
-    let mut summary = ReportSummary::default();
-    for finding in findings {
-        let bucket = match finding.recommendation() {
-            Recommendation::Safe => &mut summary.safe,
-            Recommendation::Review => &mut summary.review,
-            Recommendation::Keep => &mut summary.keep,
-        };
-        bucket.count += 1;
-        bucket.bytes += finding.size_bytes;
+impl ReportSummary {
+    /// Totals of a set of findings by recommendation and by value. Shared
+    /// by the JSON report, the terminal table and the HTML report.
+    pub fn from_findings(findings: &[Finding]) -> Self {
+        let mut summary = Self::default();
+        for finding in findings {
+            let bucket = match finding.recommendation() {
+                Recommendation::Safe => &mut summary.safe,
+                Recommendation::Review => &mut summary.review,
+                Recommendation::Keep => &mut summary.keep,
+            };
+            bucket.count += 1;
+            bucket.bytes += finding.size_bytes;
 
-        let value = finding
-            .assessment
-            .as_ref()
-            .map(|assessment| assessment.value)
-            .unwrap_or(Value::Unknown);
-        let entry = summary.by_value.entry(value).or_default();
-        entry.count += 1;
-        entry.bytes += finding.size_bytes;
+            let value = finding
+                .assessment
+                .as_ref()
+                .map(|assessment| assessment.value)
+                .unwrap_or(Value::Unknown);
+            let entry = summary.by_value.entry(value).or_default();
+            entry.count += 1;
+            entry.bytes += finding.size_bytes;
+        }
+        summary.recoverable_bytes = summary.safe.bytes + summary.review.bytes;
+        summary
     }
-    summary.recoverable_bytes = summary.safe.bytes + summary.review.bytes;
-    summary
+
+    /// Totals of one recommendation bucket.
+    pub fn totals(&self, recommendation: Recommendation) -> Totals {
+        match recommendation {
+            Recommendation::Safe => self.safe,
+            Recommendation::Review => self.review,
+            Recommendation::Keep => self.keep,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +143,18 @@ mod tests {
                 requires_admin: false,
             }),
         }
+    }
+
+    #[test]
+    fn totals_returns_the_bucket_of_each_recommendation() {
+        let summary = ReportSummary::from_findings(&[
+            finding(Recommendation::Safe, Value::RegeneratesInstantly, 10),
+            finding(Recommendation::Keep, Value::UserData, 30),
+        ]);
+
+        assert_eq!(summary.totals(Recommendation::Safe).bytes, 10);
+        assert_eq!(summary.totals(Recommendation::Review), Totals::default());
+        assert_eq!(summary.totals(Recommendation::Keep).count, 1);
     }
 
     #[test]

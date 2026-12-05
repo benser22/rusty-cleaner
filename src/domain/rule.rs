@@ -491,8 +491,11 @@ pub fn catalog() -> Vec<Rule> {
                 "poetry",
                 Category::DevCache,
                 "Cache de Poetry",
-                "Paquetes ya descargados por Poetry; se vuelven a descargar al instalar dependencias.",
-                &["%LOCALAPPDATA%/pypoetry/Cache"],
+                "Paquetes y metadatos ya descargados por Poetry (artifacts y cache); se vuelven a descargar al instalar dependencias. La carpeta virtualenvs, que está al lado, no se toca: son los entornos de tus proyectos.",
+                &[
+                    "%LOCALAPPDATA%/pypoetry/Cache/artifacts",
+                    "%LOCALAPPDATA%/pypoetry/Cache/cache",
+                ],
             )
         },
         Rule {
@@ -560,6 +563,23 @@ pub fn catalog() -> Vec<Rule> {
                 "Modelos de Whisper",
                 "Modelos de Whisper descargados; se descargan de nuevo al usarlos. Siempre se revisa.",
                 &["%USERPROFILE%/.cache/whisper"],
+            )
+        },
+        // Large redownloadable data: always reviewed, hence `ModelData`.
+        Rule {
+            class: RuleClass::ModelData,
+            native_command: Some("conda clean --all"),
+            ..cache(
+                "conda-pkgs",
+                "conda",
+                Category::DevCache,
+                "Cache de paquetes de Conda",
+                "Paquetes ya descargados y extraídos por Conda (pkgs); `conda clean --all` vacía lo mismo. Los entornos (envs) no se tocan. El espacio liberado puede ser menor: los entornos comparten archivos con pkgs.",
+                &[
+                    "%USERPROFILE%/.conda/pkgs",
+                    "%USERPROFILE%/miniconda3/pkgs",
+                    "%USERPROFILE%/anaconda3/pkgs",
+                ],
             )
         },
         // --- AppCache ---
@@ -699,20 +719,8 @@ pub fn catalog() -> Vec<Rule> {
                 &["%APPDATA%/Zoom/logs"],
             )
         },
-        Rule {
-            class: RuleClass::SyncCache,
-            ..cache(
-                "telegram-cache",
-                "telegram",
-                Category::AppCache,
-                "Cache de Telegram Desktop (revisar)",
-                "Medios y datos en caché de Telegram Desktop; se vuelven a descargar de la nube de Telegram, salvo los de chats secretos. Solo se tocan cache y media_cache; el resto de tdata (la sesión) nunca.",
-                &[
-                    "%APPDATA%/Telegram Desktop/tdata/user_data/cache",
-                    "%APPDATA%/Telegram Desktop/tdata/user_data/media_cache",
-                ],
-            )
-        },
+        // No Telegram rule on purpose: `tdata` mixes caches with the session
+        // keys, and the app's own "Manage local storage" clears it safely.
         chromium_app_cache(
             "signal-cache",
             "signal",
@@ -772,6 +780,50 @@ pub fn catalog() -> Vec<Rule> {
                     "%USERPROFILE%/Downloads/*.exe",
                     "%USERPROFILE%/Downloads/*.msi",
                 ],
+            )
+        },
+        chromium_app_cache(
+            "teams-classic-cache",
+            "teams",
+            "Caches de Teams clásico",
+            "%APPDATA%/Microsoft/Teams",
+        ),
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            min_age: Some(days(30)),
+            ..cache(
+                "onedrive-logs",
+                "onedrive",
+                Category::AppCache,
+                "Logs de OneDrive",
+                "Logs de sincronización de OneDrive con más de 30 días; solo diagnóstico. Las carpetas de cuenta (Business1, Personal) y sus ajustes no se tocan.",
+                &["%LOCALAPPDATA%/Microsoft/OneDrive/logs/*/*"],
+            )
+        },
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            min_age: Some(days(14)),
+            ..cache(
+                "riot-logs",
+                "riot",
+                Category::AppCache,
+                "Logs de Riot Client",
+                "Logs del cliente de Riot con más de 14 días; solo diagnóstico.",
+                &["%LOCALAPPDATA%/Riot Games/Riot Client/Logs"],
+            )
+        },
+        // Docker data disk: protected on purpose. It is listed so the user
+        // sees the space it takes and the right command, never to delete it.
+        Rule {
+            class: RuleClass::UserData,
+            native_command: Some("docker system prune"),
+            ..cache(
+                "docker-data-disk",
+                "docker",
+                Category::AppCache,
+                "Disco de datos de Docker (no se borra; el archivo solo encoge al compactarlo)",
+                "Imágenes, contenedores y volúmenes de Docker Desktop en un único .vhdx. Borrarlo destruye todo. `docker system prune` libera espacio dentro del disco, pero el archivo no encoge hasta compactarlo.",
+                &["%LOCALAPPDATA%/Docker/wsl/disk/docker_data.vhdx"],
             )
         },
         // --- Windows, GPU, Store and Office (phase 1a) ---
@@ -1610,7 +1662,7 @@ mod tests {
 
     #[test]
     fn phase_1b_rules_have_the_expected_recommendation() {
-        use crate::domain::assessment::Recommendation::{Review, Safe};
+        use crate::domain::assessment::Recommendation::{Keep, Review, Safe};
 
         assert_recommendations(&[
             ("bun-cache", Safe),
@@ -1623,25 +1675,31 @@ mod tests {
             ("torch-cache", Review),
             ("whisper-models", Review),
             ("zoom-logs", Safe),
-            ("telegram-cache", Review),
             ("signal-cache", Safe),
             ("element-cache", Safe),
             ("epic-webcache", Safe),
             ("epic-logs", Safe),
             ("squirrel-temp", Safe),
             ("downloads-installers", Review),
+            ("conda-pkgs", Review),
+            ("teams-classic-cache", Safe),
+            ("onedrive-logs", Safe),
+            ("riot-logs", Safe),
+            ("docker-data-disk", Keep),
         ]);
     }
 
     #[test]
     fn rules_near_credentials_only_target_known_cache_folders() {
         // These apps keep keys, sessions or toolchains next to their caches.
-        let expected: [(&str, &[&str]); 5] = [
-            ("telegram-cache", &["cache", "media_cache"]),
+        let expected: [(&str, &[&str]); 7] = [
+            ("poetry-cache", &["artifacts", "cache"]),
             ("signal-cache", &["Cache", "Code Cache", "GPUCache"]),
             ("element-cache", &["Cache", "Code Cache", "GPUCache"]),
             ("rustup-downloads", &["downloads", "tmp"]),
             ("downloads-installers", &["*.exe", "*.msi"]),
+            ("teams-classic-cache", &["Cache", "Code Cache", "GPUCache"]),
+            ("conda-pkgs", &["pkgs"]),
         ];
         let rules = catalog();
         for (id, folders) in expected {

@@ -1,7 +1,6 @@
-use std::collections::BTreeMap;
-
-use crate::domain::assessment::{Recommendation, Value};
+use crate::domain::assessment::Recommendation;
 use crate::domain::finding::{Finding, Kind};
+use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
 use crate::presentation::labels;
 use crate::util::{escape_html, human};
@@ -44,7 +43,7 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
             kind,
             human(finding.size_bytes),
             escape_html(&modified),
-            escape_html(&finding.path),
+            format!("{}{}", escape_html(&finding.path), explanation_html(finding)),
             review,
         ));
     }
@@ -89,6 +88,7 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
   .nota {{ margin-top: 10px; font-size: 12px; }}
   code {{ font-family: Consolas, monospace; }}
   ul {{ margin: 4px 0; padding-left: 20px; }}
+  details {{ margin-top: 4px; font-size: 12px; }}
 </style>
 </head>
 <body>
@@ -125,23 +125,7 @@ Puedes restaurar lo movido desde la Papelera de reciclaje de Windows.</p>
 /// Totals by recommendation and by value, plus the recoverable/liberated
 /// distinction. `Keep` is never counted as recoverable.
 fn recommendation_summary_html(findings: &[Finding]) -> String {
-    let mut by_recommendation: BTreeMap<Recommendation, (usize, u64)> = BTreeMap::new();
-    let mut by_value: BTreeMap<Value, (usize, u64)> = BTreeMap::new();
-    for finding in findings {
-        let recommendation = finding.recommendation();
-        let entry = by_recommendation.entry(recommendation).or_default();
-        entry.0 += 1;
-        entry.1 += finding.size_bytes;
-
-        let value = finding
-            .assessment
-            .as_ref()
-            .map(|assessment| assessment.value)
-            .unwrap_or(Value::Unknown);
-        let entry = by_value.entry(value).or_default();
-        entry.0 += 1;
-        entry.1 += finding.size_bytes;
-    }
+    let summary = ReportSummary::from_findings(findings);
 
     let recommendation_items: String = [
         Recommendation::Safe,
@@ -150,40 +134,67 @@ fn recommendation_summary_html(findings: &[Finding]) -> String {
     ]
     .iter()
     .filter_map(|recommendation| {
-        by_recommendation.get(recommendation).map(|(count, bytes)| {
+        let totals = summary.totals(*recommendation);
+        (totals.count > 0).then(|| {
             format!(
-                "<li>{}: {count} hallazgo(s), {}</li>",
+                "<li>{}: {} hallazgo(s), {}</li>",
                 labels::recommendation_label(Some(*recommendation)),
-                human(*bytes)
+                totals.count,
+                human(totals.bytes)
             )
         })
     })
     .collect();
 
-    let value_items: String = by_value
+    let value_items: String = summary
+        .by_value
         .iter()
-        .map(|(value, (count, bytes))| {
+        .map(|(value, totals)| {
             format!(
-                "<li>{}: {count} hallazgo(s), {}</li>",
+                "<li>{}: {} hallazgo(s), {}</li>",
                 labels::value_label(*value),
-                human(*bytes)
+                totals.count,
+                human(totals.bytes)
             )
         })
         .collect();
-
-    let recoverable: u64 = by_recommendation
-        .iter()
-        .filter(|(recommendation, _)| **recommendation != Recommendation::Keep)
-        .map(|(_, (_, bytes))| *bytes)
-        .sum();
 
     format!(
         "<div class=\"panel\"><h2>Resumen por recomendación</h2><ul>{recommendation_items}</ul>\
          <h2>Resumen por valor</h2><ul>{value_items}</ul>\
          <p><b>Espacio recuperable:</b> {} (a la Papelera). \
          <b>Espacio liberado:</b> 0 B hasta vaciar la Papelera.</p></div>",
-        human(recoverable)
+        human(summary.recoverable_bytes)
     )
+}
+
+/// Collapsible block with the value, the what-if and the reasons of one
+/// finding. Everything is escaped: reasons can quote paths.
+fn explanation_html(finding: &Finding) -> String {
+    let Some(assessment) = &finding.assessment else {
+        return "<details><summary>Por qué</summary>Sin evaluación: se trata como Revisar (informe antiguo).</details>".into();
+    };
+    let mut lines = vec![
+        format!(
+            "Valor: {}. Confianza: {}.",
+            labels::value_label(assessment.value),
+            labels::confidence_label(assessment.confidence)
+        ),
+        format!("Si lo borras: {}", assessment.what_if),
+    ];
+    if let Some(regenerate) = &assessment.regenerate {
+        lines.push(format!("Vuelve: {regenerate}."));
+    }
+    if let Some(command) = &assessment.native_command {
+        lines.push(format!("Comando nativo: {command}"));
+    }
+    lines.extend(assessment.reasons.iter().map(|reason| reason.detail.clone()));
+
+    let items: String = lines
+        .iter()
+        .map(|line| format!("<li>{}</li>", escape_html(line)))
+        .collect();
+    format!("<details><summary>Por qué</summary><ul>{items}</ul></details>")
 }
 
 /// Findings marked `Keep`: shown with the reason, never as cleanable.
@@ -251,6 +262,41 @@ fn category_totals_html(findings: &[Finding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_shows_the_explanation_of_a_finding() {
+        use crate::domain::assessment::{Assessment, Confidence, Reason, Signal, Value};
+
+        let finding = Finding {
+            rule_id: "pnpm-store".into(),
+            app: "pnpm".into(),
+            category: Some(Category::DevCache),
+            path: r"C:\u\pnpm\store".into(),
+            kind: Kind::Directory,
+            size_bytes: 10,
+            review: false,
+            modified: None,
+            assessment: Some(Assessment {
+                recommendation: Recommendation::Safe,
+                confidence: Confidence::High,
+                value: Value::RegeneratesOnDownload,
+                score: None,
+                reasons: vec![Reason {
+                    code: Signal::KnownFixedRule,
+                    detail: "Regla del catálogo".into(),
+                    weight: 0,
+                }],
+                what_if: "Se vuelve a descargar.".into(),
+                regenerate: None,
+                native_command: Some("pnpm store prune".into()),
+                requires_admin: false,
+            }),
+        };
+        let page = html(&[finding], &[]);
+        assert!(page.contains("Si lo borras: Se vuelve a descargar."));
+        assert!(page.contains("Comando nativo: pnpm store prune"));
+        assert!(page.contains("Regla del catálogo"));
+    }
 
     #[test]
     fn html_escapes_paths() {

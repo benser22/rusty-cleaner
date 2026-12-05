@@ -1,7 +1,7 @@
 //! Terminal tables for `scan` and `find`.
 
-use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
+use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
 use crate::presentation::labels;
 use crate::util::human;
@@ -75,20 +75,11 @@ fn print_explanation(finding: &Finding) {
 
 /// Recoverable vs selected space: only `Safe` is preselected.
 fn print_recommendation_totals(findings: &[Finding]) {
-    let sum = |recommendation: Recommendation| -> u64 {
-        findings
-            .iter()
-            .filter(|f| f.recommendation() == recommendation)
-            .map(|f| f.size_bytes)
-            .sum()
-    };
-    let safe = sum(Recommendation::Safe);
-    let review = sum(Recommendation::Review);
-    let keep = sum(Recommendation::Keep);
+    let summary = ReportSummary::from_findings(findings);
     println!("\nEspacio por recomendación:");
-    println!("  Seguro (preseleccionable): {}", human(safe));
-    println!("  Revisar (confirmar antes): {}", human(review));
-    println!("  Conservar (no limpiar): {}", human(keep));
+    println!("  Seguro (preseleccionable): {}", human(summary.safe.bytes));
+    println!("  Revisar (confirmar antes): {}", human(summary.review.bytes));
+    println!("  Conservar (no limpiar): {}", human(summary.keep.bytes));
 }
 
 /// One line per category with its count and size, in catalog order.

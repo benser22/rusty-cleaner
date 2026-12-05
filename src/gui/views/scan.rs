@@ -5,6 +5,7 @@ use eframe::egui;
 
 use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
+use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
 use crate::gui::state::{App, SortKey};
 use crate::gui::theme::{self, DANGER, SUNKEN_BG, TEXT};
@@ -481,30 +482,20 @@ fn header_cell(
     clicked
 }
 
-/// Explains what the recommended selection frees and how much remains in
+/// Explains what the recommended selection moves and how much remains in
 /// `Review`. Large caches (pnpm, Playwright) land here: the user must see
-/// that «Marcar seguros» frees little.
+/// that «Marcar seguros» frees little. Space is only freed once the
+/// Recycle Bin is emptied, so the note says "moves", not "frees".
 fn recommended_note(app: &App) -> Option<String> {
-    let bytes_for = |recommendation: Recommendation| -> u64 {
-        app.findings
-            .iter()
-            .filter(|finding| finding.recommendation() == recommendation)
-            .map(|finding| finding.size_bytes)
-            .sum()
-    };
-    let review_items = app
-        .findings
-        .iter()
-        .filter(|finding| finding.recommendation() == Recommendation::Review)
-        .count();
-    if review_items == 0 {
+    let summary = ReportSummary::from_findings(&app.findings);
+    if summary.review.count == 0 {
         return None;
     }
     Some(format!(
-        "Marcar seguros libera {}. Quedan {} elemento(s) en Revisar que suman {}. No se marcan solos.",
-        crate::util::human(bytes_for(Recommendation::Safe)),
-        review_items,
-        crate::util::human(bytes_for(Recommendation::Review)),
+        "Marcar seguros mueve {} a la Papelera. Quedan {} elemento(s) en Revisar que suman {}. No se marcan solos. El espacio se libera al vaciar la Papelera.",
+        crate::util::human(summary.safe.bytes),
+        summary.review.count,
+        crate::util::human(summary.review.bytes),
     ))
 }
 

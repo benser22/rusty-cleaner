@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
+use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
 use crate::engine::{cleaner, deep, safety, scanner};
 use crate::ports::{env, trash::SystemTrash};
@@ -442,7 +443,7 @@ impl App {
                 self.rebuild_order();
                 if errors.is_empty() {
                     self.status = format!(
-                        "Listo: {moved} elemento(s) movidos a la Papelera ({}).",
+                        "Listo: {moved} elemento(s) movidos a la Papelera ({}). El espacio se libera al vaciar la Papelera.",
                         util::human(bytes)
                     );
                 } else {
@@ -504,24 +505,13 @@ fn scan_status_summary(findings: &[Finding], warnings: &[String], origin: &str) 
     if review > 0 {
         parts.push(format!("{review} Grande (> 2 GB)"));
     }
-    let safe = findings
-        .iter()
-        .filter(|f| f.recommendation() == Recommendation::Safe)
-        .count();
-    let cautious = findings
-        .iter()
-        .filter(|f| f.recommendation() == Recommendation::Review)
-        .count();
-    let protected = findings
-        .iter()
-        .filter(|f| f.recommendation() == Recommendation::Keep)
-        .count();
-    parts.push(format!("{safe} seguro(s)"));
-    if cautious > 0 {
-        parts.push(format!("{cautious} a revisar"));
+    let summary = ReportSummary::from_findings(findings);
+    parts.push(format!("{} seguro(s)", summary.safe.count));
+    if summary.review.count > 0 {
+        parts.push(format!("{} a revisar", summary.review.count));
     }
-    if protected > 0 {
-        parts.push(format!("{protected} protegido(s)"));
+    if summary.keep.count > 0 {
+        parts.push(format!("{} protegido(s)", summary.keep.count));
     }
 
     format!(
