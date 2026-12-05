@@ -274,11 +274,12 @@ impl App {
                     &shallow,
                     &mut warnings,
                 ));
-                // Generic cache discovery: only with the app caches
+                // Generic discovery: only with the app caches
                 // category selected.
                 if shallow.contains(&Category::AppCache) {
                     let inventory = inventory::collect(&vars);
                     findings.extend(discovery::caches::scan(&context, &inventory, &mut warnings));
+                    findings.extend(discovery::logs::scan(&context, &inventory, &mut warnings));
                 }
             }
 

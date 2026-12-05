@@ -82,11 +82,12 @@ pub fn run(options: Options) {
             &shallow,
             &mut warnings,
         ));
-        // Generic cache discovery complements the catalog rules: it only
+        // Generic discovery complements the catalog rules: it only
         // runs when the app caches category is selected.
         if shallow.contains(&Category::AppCache) {
             let inventory = inventory::collect(&vars);
             findings.extend(discovery::caches::scan(&context, &inventory, &mut warnings));
+            findings.extend(discovery::logs::scan(&context, &inventory, &mut warnings));
         }
         findings.retain(|finding| {
             if safety::is_excluded(&finding.path, &excluded) {

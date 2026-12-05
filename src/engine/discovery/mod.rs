@@ -3,3 +3,4 @@
 //! assessment never reaches `Safe`.
 
 pub mod caches;
+pub mod logs;
