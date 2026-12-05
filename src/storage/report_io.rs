@@ -146,14 +146,9 @@ mod tests {
             size_bytes: 7,
             review: false,
             modified: None,
+            assessment: None,
         };
-        let report = ScanReport {
-            schema_version: 2,
-            tool: "test".into(),
-            generated_at: "now".into(),
-            findings: vec![finding],
-            warnings: Vec::new(),
-        };
+        let report = ScanReport::new("test".into(), "now".into(), vec![finding], Vec::new());
         let text = serde_json::to_string(&report).unwrap();
 
         let tmp = TempDir::new().unwrap();

@@ -10,7 +10,7 @@
 
 use clap::Parser as _;
 
-use rusty_cleaner::cli::args::{Cli, Command};
+use rusty_cleaner::cli::args::{Cli, Command, Format};
 use rusty_cleaner::cli::commands;
 use rusty_cleaner::gui;
 
@@ -38,8 +38,35 @@ fn main() {
             output,
             excludes,
             deep,
+            recommendation,
+            explain,
         }) => {
-            commands::scan::run(app, category, format, output, excludes, deep);
+            commands::scan::run(commands::scan::Options {
+                app,
+                categories: category,
+                format,
+                output,
+                excludes,
+                deep_alias: deep,
+                recommendation,
+                explain,
+            });
+        }
+        Some(Command::Explain {
+            app,
+            category,
+            deep,
+        }) => {
+            commands::scan::run(commands::scan::Options {
+                app,
+                categories: category,
+                format: Format::Table,
+                output: None,
+                excludes: Vec::new(),
+                deep_alias: deep,
+                recommendation: None,
+                explain: true,
+            });
         }
     }
 }

@@ -1,5 +1,3 @@
 /target
 /.cargo-target
-PLAN.md
-REFACTOR.md
-informe*
+/docs

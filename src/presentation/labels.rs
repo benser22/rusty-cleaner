@@ -1,5 +1,6 @@
 //! Spanish labels shared by the terminal table and the GUI.
 
+use crate::domain::assessment::{Confidence, Recommendation, Value};
 use crate::domain::finding::Kind;
 use crate::domain::rule::Category;
 
@@ -12,6 +13,37 @@ pub fn category_label(category: Option<Category>) -> &'static str {
         Some(Category::AppCache) => "Cachés de apps",
         Some(Category::AppLeftover) => "Restos de apps",
         None => "Búsqueda",
+    }
+}
+
+/// Spanish name of a recommendation. Old findings without an assessment
+/// are shown as «Revisar»: the conservative default.
+pub fn recommendation_label(recommendation: Option<Recommendation>) -> &'static str {
+    match recommendation.unwrap_or(Recommendation::Review) {
+        Recommendation::Safe => "Seguro",
+        Recommendation::Review => "Revisar",
+        Recommendation::Keep => "Conservar",
+    }
+}
+
+/// What is lost if the finding is deleted.
+pub fn value_label(value: Value) -> &'static str {
+    match value {
+        Value::RegeneratesInstantly => "se regenera al instante",
+        Value::RegeneratesOnDownload => "se vuelve a descargar",
+        Value::RegeneratesOnRebuild => "se regenera al compilar",
+        Value::LosesSettings => "se pierden ajustes o sesiones",
+        Value::UserData => "datos de usuario",
+        Value::Unknown => "valor desconocido",
+    }
+}
+
+/// How strong the evidence is.
+pub fn confidence_label(confidence: Confidence) -> &'static str {
+    match confidence {
+        Confidence::High => "alta",
+        Confidence::Medium => "media",
+        Confidence::Low => "baja",
     }
 }
 

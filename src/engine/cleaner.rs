@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::domain::assessment::Recommendation;
 use crate::domain::cleaning::MoveResult;
 use crate::domain::finding::{Finding, Kind};
 use crate::engine::safety::{inside_roots, is_excluded};
@@ -34,6 +35,12 @@ pub fn revalidate(
         }
         if is_excluded(&finding.path, whitelisted) {
             rejected.push(reject("la ruta está en la whitelist"));
+            continue;
+        }
+        if finding.recommendation() == Recommendation::Keep {
+            rejected.push(reject(
+                "la recomendación es Conservar: datos de usuario o ruta protegida",
+            ));
             continue;
         }
         match fs::symlink_metadata(&path) {
@@ -115,6 +122,7 @@ mod tests {
             size_bytes: 10,
             review: false,
             modified: None,
+            assessment: None,
         }
     }
 
@@ -136,6 +144,32 @@ mod tests {
         let (valid, rejected) = revalidate(&findings, &[tmp.path().to_path_buf()], &[]);
         assert_eq!(valid.len(), 1);
         assert_eq!(rejected.len(), 3);
+    }
+
+    #[test]
+    fn revalidate_rejects_keep_recommendations() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("Documents").join("resto");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut finding = finding(&dir, Kind::Directory);
+        finding.assessment = Some(crate::engine::score::assess_orphan(
+            &finding,
+            crate::domain::assessment::Confidence::High,
+            3,
+        ));
+        assert_eq!(
+            finding.recommendation(),
+            crate::domain::assessment::Recommendation::Keep
+        );
+
+        let (valid, rejected) = revalidate(&[finding], &[tmp.path().to_path_buf()], &[]);
+        assert!(valid.is_empty());
+        assert_eq!(rejected.len(), 1);
+        assert!(rejected[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Conservar")));
     }
 
     #[test]
@@ -197,6 +231,11 @@ mod tests {
             justify: "prueba".into(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
             risk: crate::domain::rule::Risk::Low,
+            class: crate::domain::rule::RuleClass::InstantCache,
+            value: None,
+            native_command: None,
+            requires_admin: false,
+            protection: crate::domain::rule::Protection::None,
             min_age: None,
             deep: DeepRule::default(),
             special: None,

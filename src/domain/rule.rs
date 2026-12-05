@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::domain::assessment::Value;
+
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 // Medium and High are reserved for future catalog rules
@@ -11,6 +13,49 @@ pub enum Risk {
     Low,
     Medium,
     High,
+}
+
+/// What kind of content a rule targets. It sets the default recommendation
+/// and the default `Value` of the findings it produces.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleClass {
+    /// Regenerates instantly: thumbnails, icons, shaders, font cache.
+    InstantCache,
+    /// Redownloaded: package stores, browser caches, test browsers.
+    DownloadableCache,
+    /// Local copy of cloud data: Office file cache, sync clients.
+    SyncCache,
+    /// Rebuilt by compiling: target dirs, indexes, build caches.
+    RebuildableCache,
+    /// Historical diagnostics: logs, WER, crash dumps.
+    DiagnosticLog,
+    /// Leftovers of an app that is no longer installed.
+    OrphanData,
+    /// Installers and download caches.
+    Installer,
+    /// AI models and other large redownloadable data.
+    ModelData,
+    /// Never delete automatically.
+    UserData,
+    /// System path: requires elevation and review.
+    SystemData,
+    /// History, cookies, sessions: explicit opt-in only.
+    PrivacyData,
+    /// Not enough evidence.
+    Unknown,
+}
+
+/// Extra protection on top of the global hard vetoes.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Protection {
+    #[default]
+    None,
+    UserContent,
+    Shared,
+    System,
+    Never,
 }
 
 /// Trash category of a rule. The GUI and the CLI let the user pick
@@ -80,6 +125,16 @@ pub struct Rule {
     pub justify: String,
     pub paths: Vec<String>,
     pub risk: Risk,
+    /// Default recommendation and value of the rule's findings.
+    pub class: RuleClass,
+    /// Overrides the class default when the rule knows better.
+    pub value: Option<Value>,
+    /// Official command that performs the cleanup better, if it exists.
+    pub native_command: Option<&'static str>,
+    /// Requires elevation; never preselected.
+    pub requires_admin: bool,
+    /// Extra protection on top of the global hard vetoes.
+    pub protection: Protection,
     /// Only list findings at least this old; the instant is injected.
     pub min_age: Option<Duration>,
     pub deep: DeepRule,
@@ -99,6 +154,18 @@ pub const BROWSER_BLACKLIST: &[&str] = &[
     "Cookies.sqlite",
     "Form History",
     "ScriptCache",
+    // Chromium and Firefox session data: the login state lives here.
+    "Network",
+    "Local Storage",
+    "Session Storage",
+    "IndexedDB",
+    "Sessions",
+    "Sessions_Encrypted",
+    "Extension Cookies",
+    "Local State",
+    "Preferences",
+    "Secure Preferences",
+    "logins.json",
 ];
 
 /// Internal rule catalog. Only known, verifiable paths.
@@ -177,7 +244,6 @@ pub fn catalog() -> Vec<Rule> {
                 "%LOCALAPPDATA%/Google/Chrome/User Data/*/Code Cache",
                 "%LOCALAPPDATA%/Google/Chrome/User Data/*/GPUCache",
                 "%LOCALAPPDATA%/Google/Chrome/User Data/*/Media Cache",
-                "%LOCALAPPDATA%/Google/Chrome/User Data/*/Service Worker/CacheStorage",
             ],
         ),
         browser_cache(
@@ -189,7 +255,6 @@ pub fn catalog() -> Vec<Rule> {
                 "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Code Cache",
                 "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/GPUCache",
                 "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Media Cache",
-                "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Service Worker/CacheStorage",
             ],
         ),
         browser_cache(
@@ -200,7 +265,6 @@ pub fn catalog() -> Vec<Rule> {
                 "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Cache",
                 "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Code Cache",
                 "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/GPUCache",
-                "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Service Worker/CacheStorage",
             ],
         ),
         browser_cache(
@@ -211,7 +275,6 @@ pub fn catalog() -> Vec<Rule> {
                 "%LOCALAPPDATA%/Opera Software/*/Cache",
                 "%LOCALAPPDATA%/Opera Software/*/Code Cache",
                 "%LOCALAPPDATA%/Opera Software/*/GPUCache",
-                "%LOCALAPPDATA%/Opera Software/*/Service Worker/CacheStorage",
             ],
         ),
         browser_cache(
@@ -222,7 +285,6 @@ pub fn catalog() -> Vec<Rule> {
                 "%LOCALAPPDATA%/Vivaldi/User Data/*/Cache",
                 "%LOCALAPPDATA%/Vivaldi/User Data/*/Code Cache",
                 "%LOCALAPPDATA%/Vivaldi/User Data/*/GPUCache",
-                "%LOCALAPPDATA%/Vivaldi/User Data/*/Service Worker/CacheStorage",
             ],
         ),
         browser_cache(
@@ -234,31 +296,60 @@ pub fn catalog() -> Vec<Rule> {
                 "%LOCALAPPDATA%/Mozilla/Firefox/Profiles/*/startupCache",
             ],
         ),
+        // Service Worker Cache API. It holds no cookies or sessions, but some
+        // installed web apps (PWA) keep their offline data here.
+        Rule {
+            class: RuleClass::Unknown,
+            ..cache(
+                "browser-service-worker-cache",
+                "browsers",
+                Category::BrowserCache,
+                "Cache de Service Workers de los navegadores (revisar)",
+                "Cache API de los Service Workers. No guarda cookies ni sesiones, pero algunas apps web instaladas (PWA) guardan ahí datos sin conexión. Siempre se lista como Revisar.",
+                &[
+                    "%LOCALAPPDATA%/Google/Chrome/User Data/*/Service Worker/CacheStorage",
+                    "%LOCALAPPDATA%/Microsoft/Edge/User Data/*/Service Worker/CacheStorage",
+                    "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/Service Worker/CacheStorage",
+                    "%LOCALAPPDATA%/Opera Software/*/Service Worker/CacheStorage",
+                    "%LOCALAPPDATA%/Vivaldi/User Data/*/Service Worker/CacheStorage",
+                ],
+            )
+        },
         // --- DevCache ---
-        cache(
-            "npm-cache",
-            "npm",
-            Category::DevCache,
-            "Cache de npm",
-            "Paquetes ya descargados por npm; `npm cache clean --force` borra exactamente esto.",
-            &["%LOCALAPPDATA%/npm-cache"],
-        ),
-        cache(
-            "pip-cache",
-            "pip",
-            Category::DevCache,
-            "Cache de pip",
-            "Wheels y respuestas HTTP ya descargadas por pip; se vuelven a descargar al reinstalar.",
-            &["%LOCALAPPDATA%/pip/cache"],
-        ),
-        cache(
-            "go-build-cache",
-            "go",
-            Category::DevCache,
-            "Cache de compilación de Go",
-            "Cache de compilación de Go; `go clean -cache` borra lo mismo y la próxima compilación la regenera.",
-            &["%LOCALAPPDATA%/go-build"],
-        ),
+        Rule {
+            native_command: Some("npm cache clean --force"),
+            ..cache(
+                "npm-cache",
+                "npm",
+                Category::DevCache,
+                "Cache de npm",
+                "Paquetes ya descargados por npm; `npm cache clean --force` borra exactamente esto.",
+                &["%LOCALAPPDATA%/npm-cache"],
+            )
+        },
+        Rule {
+            native_command: Some("pip cache purge"),
+            ..cache(
+                "pip-cache",
+                "pip",
+                Category::DevCache,
+                "Cache de pip",
+                "Wheels y respuestas HTTP ya descargadas por pip; se vuelven a descargar al reinstalar.",
+                &["%LOCALAPPDATA%/pip/cache"],
+            )
+        },
+        Rule {
+            class: RuleClass::RebuildableCache,
+            native_command: Some("go clean -cache"),
+            ..cache(
+                "go-build-cache",
+                "go",
+                Category::DevCache,
+                "Cache de compilación de Go",
+                "Cache de compilación de Go; `go clean -cache` borra lo mismo y la próxima compilación la regenera.",
+                &["%LOCALAPPDATA%/go-build"],
+            )
+        },
         cache(
             "cargo-registry",
             "cargo",
@@ -267,14 +358,17 @@ pub fn catalog() -> Vec<Rule> {
             "Crates ya descargados y sus fuentes en ~/.cargo/registry (cache y src); se vuelven a descargar al compilar.",
             &["%USERPROFILE%/.cargo/registry"],
         ),
-        cache(
-            "gradle-caches",
-            "gradle",
-            Category::DevCache,
-            "Caches de Gradle",
-            "Artefactos y caches de builds de Gradle; se regeneran en la siguiente compilación.",
-            &["%USERPROFILE%/.gradle/caches"],
-        ),
+        Rule {
+            class: RuleClass::RebuildableCache,
+            ..cache(
+                "gradle-caches",
+                "gradle",
+                Category::DevCache,
+                "Caches de Gradle",
+                "Artefactos y caches de builds de Gradle; se regeneran en la siguiente compilación.",
+                &["%USERPROFILE%/.gradle/caches"],
+            )
+        },
         cache(
             "maven-repository",
             "maven",
@@ -283,16 +377,21 @@ pub fn catalog() -> Vec<Rule> {
             "Dependencias ya descargadas en ~/.m2/repository; se vuelven a descargar al compilar.",
             &["%USERPROFILE%/.m2/repository"],
         ),
-        cache(
-            "nuget-packages",
-            "nuget",
-            Category::DevCache,
-            "Cache de paquetes NuGet",
-            "Paquetes NuGet ya descargados; `nuget locals all -clear` borra lo mismo.",
-            &["%USERPROFILE%/.nuget/packages"],
-        ),
         Rule {
+            native_command: Some("nuget locals all -clear"),
+            ..cache(
+                "nuget-packages",
+                "nuget",
+                Category::DevCache,
+                "Cache de paquetes NuGet",
+                "Paquetes NuGet ya descargados; `nuget locals all -clear` borra lo mismo.",
+                &["%USERPROFILE%/.nuget/packages"],
+            )
+        },
+        Rule {
+            class: RuleClass::RebuildableCache,
             special: Some(Special::CargoTargetDirs),
+            native_command: Some("cargo clean (en cada proyecto)"),
             ..cache(
                 "cargo-target-dirs",
                 "cargo",
@@ -302,59 +401,249 @@ pub fn catalog() -> Vec<Rule> {
                 &["%USERPROFILE%"],
             )
         },
+        Rule {
+            native_command: Some("pnpm store prune"),
+            ..cache(
+                "pnpm-store",
+                "pnpm",
+                Category::DevCache,
+                "Store de pnpm",
+                "Paquetes ya descargados en el store content-addressable de pnpm; `pnpm store prune` elimina los que ningún proyecto usa.",
+                &["%LOCALAPPDATA%/pnpm/store", "%LOCALAPPDATA%/pnpm-cache"],
+            )
+        },
+        Rule {
+            native_command: Some("npx playwright uninstall --all"),
+            ..cache(
+                "playwright-browsers",
+                "playwright",
+                Category::DevCache,
+                "Navegadores de Playwright",
+                "Chromium, Firefox y WebKit descargados por Playwright; `npx playwright uninstall --all` los quita y se vuelven a instalar con `npx playwright install`.",
+                &["%LOCALAPPDATA%/ms-playwright"],
+            )
+        },
+        Rule {
+            native_command: Some("yarn cache clean"),
+            ..cache(
+                "yarn-cache",
+                "yarn",
+                Category::DevCache,
+                "Cache global de Yarn",
+                "Paquetes ya descargados por Yarn; `yarn cache clean` vacía la misma caché y se repuebla en la siguiente instalación.",
+                &[
+                    "%LOCALAPPDATA%/Yarn/Cache",
+                    "%LOCALAPPDATA%/Yarn/Berry/cache",
+                ],
+            )
+        },
+        cache(
+            "puppeteer-browsers",
+            "puppeteer",
+            Category::DevCache,
+            "Navegadores de Puppeteer",
+            "Chromium descargado por Puppeteer; se vuelve a descargar al instalar de nuevo el navegador.",
+            &["%USERPROFILE%/.cache/puppeteer"],
+        ),
+        cache(
+            "electron-cache",
+            "electron",
+            Category::DevCache,
+            "Cache de descargas de Electron",
+            "Binarios de Electron ya descargados; se vuelven a descargar al instalar o compilar.",
+            &["%LOCALAPPDATA%/electron/Cache"],
+        ),
+        cache(
+            "electron-builder-cache",
+            "electron",
+            Category::DevCache,
+            "Cache de electron-builder",
+            "Binarios y herramientas descargadas por electron-builder; se recuperan en la siguiente compilación.",
+            &["%LOCALAPPDATA%/electron-builder/Cache"],
+        ),
+        // --- Dev tools and AI models (phase 1b) ---
+        Rule {
+            native_command: Some("bun pm cache rm"),
+            ..cache(
+                "bun-cache",
+                "bun",
+                Category::DevCache,
+                "Cache global de Bun",
+                "Paquetes ya descargados por Bun; `bun pm cache rm` vacía la misma caché y se repuebla en la siguiente instalación.",
+                &["%USERPROFILE%/.bun/install/cache"],
+            )
+        },
+        Rule {
+            native_command: Some("uv cache clean"),
+            ..cache(
+                "uv-cache",
+                "uv",
+                Category::DevCache,
+                "Cache de uv",
+                "Paquetes y wheels ya descargados por uv; `uv cache clean` vacía la misma caché.",
+                &["%LOCALAPPDATA%/uv/cache"],
+            )
+        },
+        Rule {
+            native_command: Some("poetry cache clear --all pypi"),
+            ..cache(
+                "poetry-cache",
+                "poetry",
+                Category::DevCache,
+                "Cache de Poetry",
+                "Paquetes ya descargados por Poetry; se vuelven a descargar al instalar dependencias.",
+                &["%LOCALAPPDATA%/pypoetry/Cache"],
+            )
+        },
+        Rule {
+            native_command: Some("npx cypress cache clear"),
+            ..cache(
+                "cypress-cache",
+                "cypress",
+                Category::DevCache,
+                "Binarios de Cypress",
+                "Binarios de Cypress ya descargados; se vuelven a descargar con `npx cypress install`.",
+                &["%LOCALAPPDATA%/Cypress/Cache"],
+            )
+        },
+        cache(
+            "rustup-downloads",
+            "rustup",
+            Category::DevCache,
+            "Descargas temporales de rustup",
+            "Archivos que rustup descarga al instalar o actualizar toolchains. Las toolchains instaladas (toolchains/) y settings.toml no se tocan.",
+            &[
+                "%USERPROFILE%/.rustup/downloads",
+                "%USERPROFILE%/.rustup/tmp",
+            ],
+        ),
+        Rule {
+            class: RuleClass::RebuildableCache,
+            ..cache(
+                "visualstudio-component-cache",
+                "visualstudio",
+                Category::DevCache,
+                "Cache de componentes de Visual Studio",
+                "ComponentModelCache de cada versión de Visual Studio; el IDE la reconstruye al abrirse, con un arranque más lento.",
+                &["%LOCALAPPDATA%/Microsoft/VisualStudio/*/ComponentModelCache"],
+            )
+        },
+        Rule {
+            class: RuleClass::ModelData,
+            native_command: Some("huggingface-cli delete-cache"),
+            ..cache(
+                "huggingface-cache",
+                "huggingface",
+                Category::DevCache,
+                "Modelos y datasets de Hugging Face",
+                "Modelos y datasets descargados por las librerías de Hugging Face; se descargan de nuevo al usarlos, pero pueden ocupar decenas de GB. Siempre se revisa.",
+                &["%USERPROFILE%/.cache/huggingface"],
+            )
+        },
+        Rule {
+            class: RuleClass::ModelData,
+            ..cache(
+                "torch-cache",
+                "torch",
+                Category::DevCache,
+                "Modelos de PyTorch (torch hub)",
+                "Pesos de modelos descargados por PyTorch; se descargan de nuevo al usarlos. Siempre se revisa.",
+                &["%USERPROFILE%/.cache/torch"],
+            )
+        },
+        Rule {
+            class: RuleClass::ModelData,
+            ..cache(
+                "whisper-models",
+                "whisper",
+                Category::DevCache,
+                "Modelos de Whisper",
+                "Modelos de Whisper descargados; se descargan de nuevo al usarlos. Siempre se revisa.",
+                &["%USERPROFILE%/.cache/whisper"],
+            )
+        },
         // --- AppCache ---
-        cache(
-            "explorer-thumbcache",
-            "windows",
-            Category::AppCache,
-            "Miniaturas del Explorador",
-            "Caché de miniaturas (thumbcache_*.db) del Explorador; se regenera al volver a navegar las carpetas.",
-            &["%LOCALAPPDATA%/Microsoft/Windows/Explorer/thumbcache_*.db"],
-        ),
-        cache(
-            "crash-dumps",
-            "windows",
-            Category::AppCache,
-            "Volcados de error (*.dmp)",
-            "Volcados de diagnóstico puntual; una vez resuelto el fallo no tienen valor a largo plazo.",
-            &["%LOCALAPPDATA%/CrashDumps/*.dmp"],
-        ),
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "explorer-thumbcache",
+                "windows",
+                Category::AppCache,
+                "Miniaturas del Explorador",
+                "Caché de miniaturas (thumbcache_*.db) del Explorador; se regenera al volver a navegar las carpetas.",
+                &["%LOCALAPPDATA%/Microsoft/Windows/Explorer/thumbcache_*.db"],
+            )
+        },
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            ..cache(
+                "crash-dumps",
+                "windows",
+                Category::AppCache,
+                "Volcados de error (*.dmp)",
+                "Volcados de diagnóstico puntual; una vez resuelto el fallo no tienen valor a largo plazo.",
+                &["%LOCALAPPDATA%/CrashDumps/*.dmp"],
+            )
+        },
         cache(
             "discord-cache",
             "discord",
             Category::AppCache,
             "Caches de Discord",
-            "Caches HTTP, de código y GPU de Discord; se regeneran al abrir la app.",
+            "Caches HTTP, de código, GPU y Service Worker de Discord; se regeneran al abrir la app.",
             &[
                 "%APPDATA%/discord/Cache",
                 "%APPDATA%/discord/Code Cache",
                 "%APPDATA%/discord/GPUCache",
+                "%APPDATA%/discord/Service Worker/CacheStorage",
             ],
         ),
         cache(
             "slack-cache",
             "slack",
             Category::AppCache,
-            "Cache de Slack",
-            "Cache HTTP de Slack; se regenera al abrir la app.",
-            &["%APPDATA%/Slack/Cache"],
+            "Caches de Slack",
+            "Caches HTTP, de código, GPU y Service Worker de Slack; se regeneran al abrir la app.",
+            &[
+                "%APPDATA%/Slack/Cache",
+                "%APPDATA%/Slack/Code Cache",
+                "%APPDATA%/Slack/GPUCache",
+                "%APPDATA%/Slack/Service Worker/CacheStorage",
+            ],
         ),
-        cache(
-            "jetbrains-caches",
-            "jetbrains",
-            Category::AppCache,
-            "Caches de IDEs JetBrains",
-            "Caches e índices en system/caches de cada IDE; NUNCA toca config ni plugins.",
-            &["%LOCALAPPDATA%/JetBrains/*/system/caches"],
-        ),
-        cache(
-            "ollama-logs",
-            "ollama",
-            Category::AppCache,
-            "Logs de Ollama",
-            "Logs del servidor y la app de Ollama; solo diagnóstico.",
-            &["%LOCALAPPDATA%/Ollama/logs"],
-        ),
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "steam-htmlcache",
+                "steam",
+                Category::AppCache,
+                "Caché web de Steam",
+                "Caché del navegador interno de Steam (htmlcache); se regenera al abrir la tienda, la biblioteca o la comunidad.",
+                &["%LOCALAPPDATA%/Steam/htmlcache"],
+            )
+        },
+        Rule {
+            class: RuleClass::RebuildableCache,
+            ..cache(
+                "jetbrains-caches",
+                "jetbrains",
+                Category::AppCache,
+                "Caches de IDEs JetBrains",
+                "Caches e índices en system/caches de cada IDE; NUNCA toca config ni plugins.",
+                &["%LOCALAPPDATA%/JetBrains/*/system/caches"],
+            )
+        },
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            ..cache(
+                "ollama-logs",
+                "ollama",
+                Category::AppCache,
+                "Logs de Ollama",
+                "Logs del servidor y la app de Ollama; solo diagnóstico.",
+                &["%LOCALAPPDATA%/Ollama/logs"],
+            )
+        },
         cache(
             "postman-cache",
             "postman",
@@ -364,7 +653,8 @@ pub fn catalog() -> Vec<Rule> {
             &["%LOCALAPPDATA%/Postman/Cache"],
         ),
         Rule {
-            min_age: Some(Duration::from_secs(14 * 24 * 60 * 60)),
+            class: RuleClass::DiagnosticLog,
+            min_age: Some(days(14)),
             ..cache(
                 "app-logs-old",
                 "apps",
@@ -396,6 +686,246 @@ pub fn catalog() -> Vec<Rule> {
                 "%APPDATA%/Claude/Cache",
             ],
         ),
+        // --- Apps, games and installers (phase 1b) ---
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            min_age: Some(days(14)),
+            ..cache(
+                "zoom-logs",
+                "zoom",
+                Category::AppCache,
+                "Logs de Zoom",
+                "Logs de Zoom con más de 14 días; solo diagnóstico.",
+                &["%APPDATA%/Zoom/logs"],
+            )
+        },
+        Rule {
+            class: RuleClass::SyncCache,
+            ..cache(
+                "telegram-cache",
+                "telegram",
+                Category::AppCache,
+                "Cache de Telegram Desktop (revisar)",
+                "Medios y datos en caché de Telegram Desktop; se vuelven a descargar de la nube de Telegram, salvo los de chats secretos. Solo se tocan cache y media_cache; el resto de tdata (la sesión) nunca.",
+                &[
+                    "%APPDATA%/Telegram Desktop/tdata/user_data/cache",
+                    "%APPDATA%/Telegram Desktop/tdata/user_data/media_cache",
+                ],
+            )
+        },
+        chromium_app_cache(
+            "signal-cache",
+            "signal",
+            "Caches de Signal Desktop",
+            "%APPDATA%/Signal",
+        ),
+        chromium_app_cache(
+            "element-cache",
+            "element",
+            "Caches de Element Desktop",
+            "%APPDATA%/Element",
+        ),
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "epic-webcache",
+                "epic",
+                Category::AppCache,
+                "Caché web de Epic Games Launcher",
+                "Caché del navegador interno del launcher de Epic; se regenera al abrirlo.",
+                &["%LOCALAPPDATA%/EpicGamesLauncher/Saved/webcache*"],
+            )
+        },
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            min_age: Some(days(14)),
+            ..cache(
+                "epic-logs",
+                "epic",
+                Category::AppCache,
+                "Logs de Epic Games Launcher",
+                "Logs del launcher de Epic con más de 14 días; solo diagnóstico.",
+                &["%LOCALAPPDATA%/EpicGamesLauncher/Saved/Logs"],
+            )
+        },
+        Rule {
+            class: RuleClass::DownloadableCache,
+            ..cache(
+                "squirrel-temp",
+                "squirrel",
+                Category::AppCache,
+                "Temporales de actualizaciones Squirrel",
+                "Paquetes de actualización descargados por apps con instalador Squirrel (Discord, Slack...); se descargan de nuevo en la próxima actualización.",
+                &["%LOCALAPPDATA%/SquirrelTemp"],
+            )
+        },
+        Rule {
+            class: RuleClass::Installer,
+            min_age: Some(days(60)),
+            ..cache(
+                "downloads-installers",
+                "downloads",
+                Category::AppCache,
+                "Instaladores antiguos en Descargas (revisar)",
+                "Instaladores .exe y .msi en la raíz de Descargas con más de 60 días. Pueden ser el único instalador que tienes de un programa; por eso siempre se revisan. Las subcarpetas no se tocan.",
+                &[
+                    "%USERPROFILE%/Downloads/*.exe",
+                    "%USERPROFILE%/Downloads/*.msi",
+                ],
+            )
+        },
+        // --- Windows, GPU, Store and Office (phase 1a) ---
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "explorer-iconcache",
+                "windows",
+                Category::AppCache,
+                "Caché de iconos del Explorador",
+                "Caché de iconos (iconcache_*.db e IconCache.db); el Explorador la reconstruye sola. Si está en uso, el borrado falla por ítem y el resto continúa.",
+                &[
+                    "%LOCALAPPDATA%/Microsoft/Windows/Explorer/iconcache_*.db",
+                    "%LOCALAPPDATA%/IconCache.db",
+                ],
+            )
+        },
+        Rule {
+            class: RuleClass::DownloadableCache,
+            ..cache(
+                "inet-cache-ie",
+                "windows",
+                Category::AppCache,
+                "Caché de Internet heredada (INetCache\\IE)",
+                "Caché web heredada del sistema; se vuelve a descargar al navegar. Content.Outlook, Content.Word y Content.MSO se dejan fuera a propósito: pueden contener copias temporales de documentos abiertos.",
+                &["%LOCALAPPDATA%/Microsoft/Windows/INetCache/IE"],
+            )
+        },
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            min_age: Some(days(30)),
+            ..cache(
+                "wer-reports",
+                "windows",
+                Category::AppCache,
+                "Informes de errores de Windows (WER)",
+                "Informes de fallos archivados o en cola con más de 30 días; solo sirven como diagnóstico histórico.",
+                &[
+                    "%LOCALAPPDATA%/Microsoft/Windows/WER/ReportArchive/*",
+                    "%LOCALAPPDATA%/Microsoft/Windows/WER/ReportQueue/*",
+                ],
+            )
+        },
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "d3d-shader-cache",
+                "windows",
+                Category::AppCache,
+                "Caché de shaders de DirectX",
+                "Shaders compilados por DirectX (D3DSCache); juegos y apps los recompilan en el siguiente arranque, con algún tirón al principio.",
+                &["%LOCALAPPDATA%/D3DSCache"],
+            )
+        },
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "amd-shader-cache",
+                "amd",
+                Category::AppCache,
+                "Cachés de shaders de AMD",
+                "Shaders compilados por el driver de AMD (DirectX, Vulkan y OpenGL); el driver los regenera al ejecutar juegos.",
+                &[
+                    "%LOCALAPPDATA%/AMD/DxCache",
+                    "%LOCALAPPDATA%/AMD/DxcCache",
+                    "%LOCALAPPDATA%/AMD/VkCache",
+                    "%LOCALAPPDATA%/AMD/OglCache",
+                ],
+            )
+        },
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "nvidia-shader-cache",
+                "nvidia",
+                Category::AppCache,
+                "Cachés de shaders de NVIDIA",
+                "Shaders compilados por el driver de NVIDIA (DirectX y OpenGL); el driver los regenera al ejecutar juegos.",
+                &[
+                    "%LOCALAPPDATA%/NVIDIA/DXCache",
+                    "%LOCALAPPDATA%/NVIDIA/GLCache",
+                ],
+            )
+        },
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "intel-shader-cache",
+                "intel",
+                Category::AppCache,
+                "Caché de shaders de Intel",
+                "Shaders compilados por el driver gráfico de Intel; el driver los regenera al ejecutar juegos.",
+                &["%LOCALAPPDATA%/Intel/ShaderCache"],
+            )
+        },
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "store-temp-state",
+                "store",
+                Category::AppCache,
+                "Estado temporal de apps de la Tienda",
+                "Carpeta TempState de cada app empaquetada (MSIX/UWP): temporales que la app recrea al abrirse.",
+                &["%LOCALAPPDATA%/Packages/*/TempState"],
+            )
+        },
+        Rule {
+            class: RuleClass::InstantCache,
+            ..cache(
+                "store-ac-temp",
+                "store",
+                Category::AppCache,
+                "Temporales de apps de la Tienda (AC\\Temp)",
+                "Carpeta temporal del contenedor de cada app empaquetada; la app la recrea al abrirse.",
+                &["%LOCALAPPDATA%/Packages/*/AC/Temp"],
+            )
+        },
+        Rule {
+            class: RuleClass::Unknown,
+            ..cache(
+                "store-local-cache",
+                "store",
+                Category::AppCache,
+                "LocalCache de apps de la Tienda (revisar)",
+                "LocalCache es heterogéneo: en unas apps es caché pura y en otras guarda estado o datos del usuario (apps de escritorio empaquetadas, Python de la Tienda, etc.). Siempre se lista como Revisar.",
+                &["%LOCALAPPDATA%/Packages/*/LocalCache"],
+            )
+        },
+        Rule {
+            class: RuleClass::DiagnosticLog,
+            min_age: Some(days(30)),
+            ..cache(
+                "office-telemetry",
+                "office",
+                Category::AppCache,
+                "Telemetría de Office (OTele)",
+                "Archivos de telemetría de Office con más de 30 días; no contienen documentos. Se dejan fuera las bases .db activas y UnsavedFiles.",
+                &["%LOCALAPPDATA%/Microsoft/Office/OTele/*OTele.dat"],
+            )
+        },
+        Rule {
+            class: RuleClass::SyncCache,
+            ..cache(
+                "office-file-cache",
+                "office",
+                Category::AppCache,
+                "Caché de archivos de Office (OfficeFileCache)",
+                "Copia local de documentos abiertos desde la nube o SharePoint. No es el original: se vuelve a sincronizar, pero la próxima apertura tarda. Siempre se revisa.",
+                &[
+                    "%LOCALAPPDATA%/Microsoft/Office/16.0/OfficeFileCache",
+                    "%LOCALAPPDATA%/Microsoft/Office/15.0/OfficeFileCache",
+                ],
+            )
+        },
     ];
 
     // Leftover rules of the app catalog (the deep engine's input).
@@ -754,6 +1284,13 @@ fn base(
     paths: &[&str],
     risk: Risk,
 ) -> Rule {
+    let class = match category {
+        Category::Temp => RuleClass::InstantCache,
+        Category::BrowserCache => RuleClass::DownloadableCache,
+        Category::DevCache => RuleClass::DownloadableCache,
+        Category::AppCache => RuleClass::DownloadableCache,
+        Category::AppLeftover => RuleClass::OrphanData,
+    };
     Rule {
         id: id.into(),
         app: app.into(),
@@ -762,6 +1299,11 @@ fn base(
         justify: justify.into(),
         paths: paths.iter().map(|p| p.to_string()).collect(),
         risk,
+        class,
+        value: None,
+        native_command: None,
+        requires_admin: false,
+        protection: Protection::None,
         min_age: None,
         deep: DeepRule::default(),
         special: None,
@@ -777,6 +1319,28 @@ fn browser_cache(id: &str, app: &str, description: &str, paths: &[&str]) -> Rule
         description,
         "Caches del navegador (HTTP, código, GPU, multimedia o Service Worker); el navegador las regenera al navegar.",
         paths,
+        Risk::Low,
+    )
+}
+
+/// Age filter helper: `days(14)` reads better than raw seconds.
+fn days(count: u64) -> Duration {
+    Duration::from_secs(count * 24 * 60 * 60)
+}
+
+/// Cache rule for a Chromium-based desktop app (Electron and similar):
+/// the three standard cache folders under the app data root. Session
+/// folders (Local Storage, IndexedDB, Network...) are never listed.
+fn chromium_app_cache(id: &str, app: &str, description: &str, root: &str) -> Rule {
+    let paths = ["Cache", "Code Cache", "GPUCache"].map(|name| format!("{root}/{name}"));
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    base(
+        id,
+        app,
+        Category::AppCache,
+        description,
+        "Caches HTTP, de código y GPU de una app basada en Chromium; se regeneran al abrir la app.",
+        &paths,
         Risk::Low,
     )
 }
@@ -829,6 +1393,42 @@ mod tests {
                 r"C:\u\AppData\Local".to_string(),
             ),
         ])
+    }
+
+    /// Builds a finding for a rule at the given path.
+    fn finding_for(rule: &Rule, path: &str) -> crate::domain::finding::Finding {
+        use crate::domain::finding::{Finding, Kind};
+
+        Finding {
+            rule_id: rule.id.clone(),
+            app: rule.app.clone(),
+            category: Some(rule.category),
+            path: path.into(),
+            kind: Kind::Directory,
+            size_bytes: 1,
+            review: false,
+            modified: None,
+            assessment: None,
+        }
+    }
+
+    /// Asserts the assessed recommendation of catalog rules by id.
+    fn assert_recommendations(expected: &[(&str, crate::domain::assessment::Recommendation)]) {
+        use crate::engine::score::assess_fixed;
+
+        let rules = catalog();
+        for (id, recommendation) in expected {
+            let rule = rules
+                .iter()
+                .find(|rule| rule.id == *id)
+                .unwrap_or_else(|| panic!("falta la regla {id}"));
+            let finding = finding_for(rule, r"C:\Users\ana\AppData\Local\x");
+            assert_eq!(
+                assess_fixed(rule, &finding).recommendation,
+                *recommendation,
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -985,6 +1585,166 @@ mod tests {
                     rule.id,
                     path
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn phase_1a_rules_have_the_expected_recommendation() {
+        use crate::domain::assessment::Recommendation::{Review, Safe};
+
+        assert_recommendations(&[
+            ("explorer-iconcache", Safe),
+            ("inet-cache-ie", Safe),
+            ("wer-reports", Safe),
+            ("d3d-shader-cache", Safe),
+            ("amd-shader-cache", Safe),
+            ("nvidia-shader-cache", Safe),
+            ("intel-shader-cache", Safe),
+            ("store-temp-state", Safe),
+            ("store-ac-temp", Safe),
+            ("store-local-cache", Review),
+            ("office-telemetry", Safe),
+        ]);
+    }
+
+    #[test]
+    fn phase_1b_rules_have_the_expected_recommendation() {
+        use crate::domain::assessment::Recommendation::{Review, Safe};
+
+        assert_recommendations(&[
+            ("bun-cache", Safe),
+            ("uv-cache", Safe),
+            ("poetry-cache", Safe),
+            ("cypress-cache", Safe),
+            ("rustup-downloads", Safe),
+            ("visualstudio-component-cache", Review),
+            ("huggingface-cache", Review),
+            ("torch-cache", Review),
+            ("whisper-models", Review),
+            ("zoom-logs", Safe),
+            ("telegram-cache", Review),
+            ("signal-cache", Safe),
+            ("element-cache", Safe),
+            ("epic-webcache", Safe),
+            ("epic-logs", Safe),
+            ("squirrel-temp", Safe),
+            ("downloads-installers", Review),
+        ]);
+    }
+
+    #[test]
+    fn rules_near_credentials_only_target_known_cache_folders() {
+        // These apps keep keys, sessions or toolchains next to their caches.
+        let expected: [(&str, &[&str]); 5] = [
+            ("telegram-cache", &["cache", "media_cache"]),
+            ("signal-cache", &["Cache", "Code Cache", "GPUCache"]),
+            ("element-cache", &["Cache", "Code Cache", "GPUCache"]),
+            ("rustup-downloads", &["downloads", "tmp"]),
+            ("downloads-installers", &["*.exe", "*.msi"]),
+        ];
+        let rules = catalog();
+        for (id, folders) in expected {
+            let rule = rules
+                .iter()
+                .find(|rule| rule.id == id)
+                .unwrap_or_else(|| panic!("falta la regla {id}"));
+            for path in &rule.paths {
+                let last = path.rsplit('/').next().unwrap_or_default();
+                assert!(
+                    folders.contains(&last),
+                    "{id}: {path} no termina en una carpeta conocida"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn office_file_cache_is_sync_cache_and_review() {
+        use crate::domain::assessment::Recommendation;
+        use crate::domain::finding::{Finding, Kind};
+        use crate::engine::score::assess_fixed;
+
+        let rule = catalog()
+            .into_iter()
+            .find(|rule| rule.id == "office-file-cache")
+            .expect("falta la regla office-file-cache");
+        assert_eq!(rule.class, RuleClass::SyncCache);
+        let finding = Finding {
+            rule_id: rule.id.clone(),
+            app: rule.app.clone(),
+            category: Some(rule.category),
+            path: r"C:\Users\ana\AppData\Local\Microsoft\Office\16.0\OfficeFileCache".into(),
+            kind: Kind::Directory,
+            size_bytes: 1,
+            review: false,
+            modified: None,
+            assessment: None,
+        };
+        assert_eq!(
+            assess_fixed(&rule, &finding).recommendation,
+            Recommendation::Review
+        );
+    }
+
+    #[test]
+    fn browser_rules_only_target_cache_folders() {
+        // Closed list: every browser path must end in a cache folder.
+        // Session folders (Network, Local Storage, IndexedDB...) never enter.
+        let allowed = [
+            "cache",
+            "code cache",
+            "gpucache",
+            "media cache",
+            "cache2",
+            "startupcache",
+            "cachestorage",
+        ];
+        for rule in catalog()
+            .into_iter()
+            .filter(|rule| rule.category == Category::BrowserCache)
+        {
+            for path in &rule.paths {
+                let last = path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                assert!(
+                    allowed.contains(&last.as_str()),
+                    "{}: {path} no termina en una carpeta de caché",
+                    rule.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn service_worker_cache_is_always_review() {
+        use crate::domain::assessment::Recommendation::Review;
+
+        assert_recommendations(&[("browser-service-worker-cache", Review)]);
+    }
+
+    #[test]
+    fn store_and_office_rules_leave_user_state_alone() {
+        let forbidden = [
+            "unsavedfiles",
+            "localstate",
+            "roamingstate",
+            "content.outlook",
+            "content.word",
+            "content.mso",
+        ];
+        for rule in catalog()
+            .into_iter()
+            .filter(|rule| rule.app == "store" || rule.app == "office")
+        {
+            for path in &rule.paths {
+                let lower = path.to_lowercase();
+                for name in forbidden {
+                    assert!(!lower.contains(name), "{}: {path} toca {name}", rule.id);
+                }
             }
         }
     }

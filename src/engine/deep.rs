@@ -13,10 +13,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::domain::assessment::Confidence;
 use crate::domain::finding::{Finding, Kind};
 use crate::domain::rule::{self, Category, LocationKind, Risk, Rule};
 use crate::engine::safety;
 use crate::engine::scanner;
+use crate::engine::score;
 use crate::engine::shortcut;
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,14 +27,6 @@ pub enum OrphanStatus {
     Orphan,
     Residual,
     Unverified,
-}
-
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum Confidence {
-    High,
-    Medium,
-    Low,
 }
 
 #[derive(Serialize, Clone, PartialEq, Eq, Debug)]
@@ -288,15 +282,24 @@ pub fn orphan_findings(findings: &[DeepFinding]) -> Vec<Finding> {
     findings
         .iter()
         .filter(|finding| finding.status == OrphanStatus::Orphan)
-        .map(|finding| Finding {
-            rule_id: finding.rule_id.clone(),
-            app: finding.app.clone(),
-            category: Some(Category::AppLeftover),
-            path: finding.path.clone(),
-            kind: finding.kind,
-            size_bytes: finding.size_bytes,
-            review: scanner::is_review(finding.size_bytes),
-            modified: finding.modified,
+        .map(|finding| {
+            let mut clean = Finding {
+                rule_id: finding.rule_id.clone(),
+                app: finding.app.clone(),
+                category: Some(Category::AppLeftover),
+                path: finding.path.clone(),
+                kind: finding.kind,
+                size_bytes: finding.size_bytes,
+                review: scanner::is_review(finding.size_bytes),
+                modified: finding.modified,
+                assessment: None,
+            };
+            clean.assessment = Some(score::assess_orphan(
+                &clean,
+                finding.confidence,
+                finding.evidence.witnesses,
+            ));
+            clean
         })
         .collect()
 }
@@ -1006,6 +1009,11 @@ mod tests {
             justify: "test".into(),
             paths: Vec::new(),
             risk: Risk::Low,
+            class: crate::domain::rule::RuleClass::SystemData,
+            value: None,
+            native_command: None,
+            requires_admin: false,
+            protection: crate::domain::rule::Protection::None,
             min_age: None,
             special: None,
             deep: DeepRule {

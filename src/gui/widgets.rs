@@ -287,12 +287,8 @@ pub fn flying_windows98(ui: &mut egui::Ui) {
             // Diagonal drift up, wrapping vertically across the whole
             // canvas so every band of the hero keeps traffic.
             let span = canvas.height() + 2.0 * unit;
-            let y = canvas.top() - unit
-                + ((lane * span) - t * y_travel).rem_euclid(span);
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(x, y),
-                egui::vec2(unit, unit * 0.8),
-            );
+            let y = canvas.top() - unit + ((lane * span) - t * y_travel).rem_euclid(span);
+            let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(unit, unit * 0.8));
             if !rect.intersects(canvas) {
                 continue;
             }

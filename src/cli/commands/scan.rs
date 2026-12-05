@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use crate::cli::args::{CategoryArg, Format};
+use crate::cli::args::{CategoryArg, Format, RecommendationArg};
 use crate::cli::output::emit;
 use crate::domain::rule::{self, Category};
 use crate::engine::{deep, safety, scanner};
@@ -24,16 +24,32 @@ fn resolve_categories(categories: Vec<CategoryArg>, deep_alias: bool) -> Vec<Cat
     selected.iter().map(|c| c.category()).collect()
 }
 
+/// Everything `scan` and `explain` need. A struct keeps the argument
+/// list short and makes the dispatch in `main` self-documenting.
+pub struct Options {
+    pub app: Option<String>,
+    pub categories: Vec<CategoryArg>,
+    pub format: Format,
+    pub output: Option<PathBuf>,
+    pub excludes: Vec<String>,
+    pub deep_alias: bool,
+    pub recommendation: Option<RecommendationArg>,
+    pub explain: bool,
+}
+
 /// Category scan: shallow collection plus, when requested, the deep
 /// footprint engine for the restos of apps.
-pub fn run(
-    app: Option<String>,
-    categories: Vec<CategoryArg>,
-    format: Format,
-    output: Option<PathBuf>,
-    excludes: Vec<String>,
-    deep_alias: bool,
-) {
+pub fn run(options: Options) {
+    let Options {
+        app,
+        categories,
+        format,
+        output,
+        excludes,
+        deep_alias,
+        recommendation,
+        explain,
+    } = options;
     let categories = resolve_categories(categories, deep_alias);
 
     check_known_app(app.as_deref());
@@ -96,8 +112,11 @@ pub fn run(
     }
 
     scanner::dedupe_findings(&mut findings);
+    if let Some(filter) = recommendation {
+        findings.retain(|finding| finding.recommendation() == filter.recommendation());
+    }
     print_warnings(&warnings);
-    emit(&findings, &warnings, format, output);
+    emit(&findings, &warnings, format, output, explain);
 }
 
 /// Counts what the deep engine saw but did not turn into cleanable

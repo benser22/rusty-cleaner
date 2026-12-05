@@ -10,17 +10,28 @@ use crate::presentation::{html, table};
 const READ_ONLY_FOOTER: &str = "Modo solo lectura. Nada ha sido modificado.";
 
 /// Emits a classic-mode report in the requested format.
-pub fn emit(findings: &[Finding], warnings: &[String], format: Format, output: Option<PathBuf>) {
+pub fn emit(
+    findings: &[Finding],
+    warnings: &[String],
+    format: Format,
+    output: Option<PathBuf>,
+    explain: bool,
+) {
     match format {
-        Format::Table => table::print_table(findings, READ_ONLY_FOOTER),
+        Format::Table => {
+            if explain {
+                table::print_explained_table(findings, READ_ONLY_FOOTER);
+            } else {
+                table::print_table(findings, READ_ONLY_FOOTER);
+            }
+        }
         Format::Json => write_or_print_json(
-            &ScanReport {
-                schema_version: 2,
-                tool: env!("CARGO_PKG_VERSION").into(),
-                generated_at: chrono::Local::now().to_rfc3339(),
-                findings: findings.to_vec(),
-                warnings: warnings.to_vec(),
-            },
+            &ScanReport::new(
+                env!("CARGO_PKG_VERSION").into(),
+                chrono::Local::now().to_rfc3339(),
+                findings.to_vec(),
+                warnings.to_vec(),
+            ),
             output,
         ),
         Format::Html => write_html(|| html::html(findings, warnings), output),

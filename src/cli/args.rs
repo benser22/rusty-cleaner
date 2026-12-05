@@ -4,6 +4,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+use crate::domain::assessment::Recommendation;
 use crate::domain::rule::Category;
 
 /// Trash category selectable on the command line.
@@ -43,6 +44,27 @@ impl CategoryArg {
             CategoryArg::AppCache,
             CategoryArg::AppLeftover,
         ]
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[value(rename_all = "kebab-case")]
+pub enum RecommendationArg {
+    /// Safe to clean: preselected
+    Safe,
+    /// Needs a review before cleaning
+    Review,
+    /// Protected: never cleaned
+    Keep,
+}
+
+impl RecommendationArg {
+    pub fn recommendation(self) -> Recommendation {
+        match self {
+            RecommendationArg::Safe => Recommendation::Safe,
+            RecommendationArg::Review => Recommendation::Review,
+            RecommendationArg::Keep => Recommendation::Keep,
+        }
     }
 }
 
@@ -89,6 +111,24 @@ pub enum Command {
         /// Paths to exclude from the report (repeatable). Neither scanned nor listed.
         #[arg(long = "exclude", value_name = "RUTA")]
         excludes: Vec<String>,
+        /// Alias of `--category app-leftover` (kept for compatibility)
+        #[arg(long)]
+        deep: bool,
+        /// Only list findings with this recommendation
+        #[arg(long, value_enum, value_name = "RECOMENDACION")]
+        recommendation: Option<RecommendationArg>,
+        /// Print the reasons, value and what-if of every finding
+        #[arg(long)]
+        explain: bool,
+    },
+    /// Read-only scan that explains every recommendation
+    Explain {
+        /// Catalog application (e.g. "cursor"); only applies to restos
+        #[arg(long)]
+        app: Option<String>,
+        /// Trash categories to scan (repeatable; default: all)
+        #[arg(long, value_enum, value_name = "CATEGORIA")]
+        category: Vec<CategoryArg>,
         /// Alias of `--category app-leftover` (kept for compatibility)
         #[arg(long)]
         deep: bool,

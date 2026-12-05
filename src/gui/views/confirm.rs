@@ -4,6 +4,8 @@
 
 use eframe::egui;
 
+use crate::domain::assessment::Recommendation;
+use crate::domain::finding::Finding;
 use crate::gui::state::App;
 use crate::gui::theme::{self, DANGER, PANEL_BG, SUNKEN_BG};
 use crate::gui::widgets;
@@ -40,6 +42,14 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
 
             let selected = app.selected_indices();
             let bytes = app.selected_bytes();
+            let review = selected
+                .iter()
+                .filter(|&&index| {
+                    app.findings
+                        .get(index)
+                        .is_some_and(|f| f.recommendation() == Recommendation::Review)
+                })
+                .count();
             let items = if selected.len() == 1 {
                 "elemento"
             } else {
@@ -50,6 +60,15 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 selected.len(),
                 util::human(bytes)
             ));
+            if review > 0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{review} elemento(s) están en «Revisar»: comprueba su ruta antes de continuar."
+                    ))
+                    .color(DANGER)
+                    .strong(),
+                );
+            }
             ui.add_space(8.0);
 
             theme::sunken(ui, SUNKEN_BG, false, |ui| {
@@ -61,8 +80,22 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                         for index in &selected {
                             ui.horizontal(|ui| {
                                 // The dialog edits the main selection.
-                                ui.checkbox(&mut app.checked[*index], "");
-                                ui.add(egui::Label::new(&app.findings[*index].path).truncate());
+                                let selectable =
+                                    app.findings.get(*index).is_some_and(Finding::is_selectable);
+                                ui.add_enabled(
+                                    selectable,
+                                    egui::Checkbox::new(&mut app.checked[*index], ""),
+                                );
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "{} · {}",
+                                        crate::presentation::labels::recommendation_label(
+                                            app.findings.get(*index).map(Finding::recommendation)
+                                        ),
+                                        app.findings[*index].path
+                                    ))
+                                    .truncate(),
+                                );
                             });
                         }
                     });

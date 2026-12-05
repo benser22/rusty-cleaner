@@ -247,16 +247,12 @@ pub fn warnings_dialog(app: &mut App, ctx: &egui::Context) {
             ui.add_space(8.0);
 
             // The reasons behind a «0 movido(s), N error(es)» outcome.
-            ui.label(egui::RichText::new(
-                "Causas frecuentes:",
-            ).strong());
+            ui.label(egui::RichText::new("Causas frecuentes:").strong());
             ui.label(
                 "• En uso: un programa tiene abierto el archivo o la carpeta \
                  (por ejemplo el navegador con su caché). Ciérralo y vuelve a limpiar.",
             );
-            ui.label(
-                "• Permisos: la ruta necesita privilegios que el proceso no tiene.",
-            );
+            ui.label("• Permisos: la ruta necesita privilegios que el proceso no tiene.");
             ui.label(
                 "• Cambió mientras limpiábamos: ya no existe, es un enlace o la \
                  whitelist lo protege (se omite por diseño, no es un fallo).",

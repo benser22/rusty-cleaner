@@ -3,6 +3,8 @@
 
 use eframe::egui;
 
+use crate::domain::assessment::Recommendation;
+use crate::domain::finding::Finding;
 use crate::domain::rule::Category;
 use crate::gui::state::{App, SortKey};
 use crate::gui::theme::{self, DANGER, SUNKEN_BG, TEXT};
@@ -65,10 +67,14 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
     }
 
     actions_row(app, ui);
+    if let Some(note) = recommended_note(app) {
+        widgets::hint(ui, &note);
+    }
     ui.add_space(8.0);
     theme::sunken(ui, SUNKEN_BG, true, |ui| {
         const ROW_H: f32 = 20.0;
         const CHECK_W: f32 = 24.0;
+        const RECOMMENDATION_W: f32 = 90.0;
         const CATEGORY_W: f32 = 140.0;
         const KIND_W: f32 = 70.0;
         const SIZE_W: f32 = 80.0;
@@ -86,24 +92,26 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                 // overflow the viewport by their total width.
                 let path_w = (ui.available_width()
                     - CHECK_W
+                    - RECOMMENDATION_W
                     - CATEGORY_W
                     - KIND_W
                     - SIZE_W
                     - MODIFIED_W
                     - COPY_W
-                    - 6.0 * 10.0)
+                    - 7.0 * 10.0)
                     .max(30.0);
                 // Exact span of the table: the header band and the
                 // selected-row bands end at the same x, instead of
                 // each trusting the scroll viewport's available width.
                 let table_w = CHECK_W
+                    + RECOMMENDATION_W
                     + CATEGORY_W
                     + KIND_W
                     + SIZE_W
                     + MODIFIED_W
                     + path_w
                     + COPY_W
-                    + 6.0 * 10.0;
+                    + 7.0 * 10.0;
 
                 ui.spacing_mut().item_spacing.x = 10.0;
 
@@ -121,11 +129,11 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
 
                 // Sortable headers: click toggles asc/desc, and the
                 // active column carries the direction arrow.
-                let arrow = |app: &App, key: SortKey| {
-                    (app.sort_key == Some(key)).then_some(app.sort_desc)
-                };
+                let arrow =
+                    |app: &App, key: SortKey| (app.sort_key == Some(key)).then_some(app.sort_desc);
                 ui.horizontal(|ui| {
                     header_cell(ui, CHECK_W, "✔", None);
+                    header_cell(ui, RECOMMENDATION_W, "Recomendación", None);
                     if header_cell(
                         ui,
                         CATEGORY_W,
@@ -181,11 +189,18 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                         ui.painter().rect_filled(row_rect, 0.0, theme::LIGHT_FACE);
                     }
 
+                    let selectable = app.findings[i].is_selectable();
                     let finding = &app.findings[i];
                     let row_ui = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         cell(ui, CHECK_W, ROW_H, |ui| {
-                            ui.checkbox(&mut app.checked[i], "");
+                            ui.add_enabled(
+                                selectable,
+                                egui::Checkbox::new(&mut app.checked[i], ""),
+                            );
+                        });
+                        cell(ui, RECOMMENDATION_W, ROW_H, |ui| {
+                            recommendation_label(ui, finding);
                         });
                         cell(ui, CATEGORY_W, ROW_H, |ui| {
                             ui.label(crate::presentation::labels::category_label(
@@ -210,20 +225,23 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                         cell(ui, COPY_W, ROW_H, |ui| {
                             // Icon centered in its cell; the review
                             // badge, when present, sits left of it.
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let spare = (COPY_W - 24.0).max(0.0);
-                                let (pad, _) = ui.allocate_exact_size(
-                                    egui::vec2(spare / 2.0, ROW_H),
-                                    egui::Sense::hover(),
-                                );
-                                let _ = pad;
-                                if copy_button98(ui, &finding.path) {
-                                    app.status = format!("Ruta copiada: {}", finding.path);
-                                }
-                                if finding.review {
-                                    review_badge(ui);
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let spare = (COPY_W - 24.0).max(0.0);
+                                    let (pad, _) = ui.allocate_exact_size(
+                                        egui::vec2(spare / 2.0, ROW_H),
+                                        egui::Sense::hover(),
+                                    );
+                                    let _ = pad;
+                                    if copy_button98(ui, &finding.path) {
+                                        app.status = format!("Ruta copiada: {}", finding.path);
+                                    }
+                                    if finding.review {
+                                        review_badge(ui);
+                                    }
+                                },
+                            );
                         });
                     });
 
@@ -242,14 +260,81 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                         egui::Id::new(("finding-row", i)),
                         egui::Sense::click(),
                     );
-                    if row.clicked() {
+                    if row.clicked() && selectable {
                         app.checked[i] = !app.checked[i];
                     }
                     if row.hovered() {
+                        app.detail = Some(i);
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                 }
             });
+    });
+    detail_panel(app, ui);
+}
+
+/// Recommendation word with its colour and a tooltip that explains the
+/// decision: what is lost, how it comes back and the reasons.
+fn recommendation_label(ui: &mut egui::Ui, finding: &Finding) {
+    let (text, color) = match finding.recommendation() {
+        Recommendation::Safe => ("Seguro", egui::Color32::from_rgb(0x00, 0x78, 0x00)),
+        Recommendation::Review => ("Revisar", REVIEW_YELLOW),
+        Recommendation::Keep => ("Conservar", DANGER),
+    };
+    ui.label(egui::RichText::new(text).strong().color(color))
+        .on_hover_text(recommendation_hover(finding));
+}
+
+/// Multi-line tooltip: value, what-if, regeneration and reasons.
+fn recommendation_hover(finding: &Finding) -> String {
+    let Some(assessment) = &finding.assessment else {
+        return "Informe antiguo sin evaluación: se trata como Revisar. No se marca solo.".into();
+    };
+    let mut text = format!(
+        "Valor: {}.\nSi lo borras: {}",
+        crate::presentation::labels::value_label(assessment.value),
+        assessment.what_if
+    );
+    if let Some(regenerate) = &assessment.regenerate {
+        text.push_str(&format!("\nVuelve: {regenerate}."));
+    }
+    if let Some(command) = &assessment.native_command {
+        text.push_str(&format!("\nComando nativo: {command}"));
+    }
+    for reason in &assessment.reasons {
+        text.push_str(&format!("\n• {}", reason.detail));
+    }
+    text
+}
+
+/// Bottom panel with the full assessment of the row under the pointer.
+fn detail_panel(app: &App, ui: &mut egui::Ui) {
+    let Some(index) = app.detail.filter(|index| *index < app.findings.len()) else {
+        return;
+    };
+    let finding = &app.findings[index];
+    ui.add_space(8.0);
+    theme::sunken(ui, SUNKEN_BG, false, |ui| {
+        ui.label(
+            egui::RichText::new(format!(
+                "{} · {} · {}",
+                crate::presentation::labels::recommendation_label(Some(finding.recommendation())),
+                crate::presentation::labels::category_label(finding.category),
+                crate::util::human(finding.size_bytes)
+            ))
+            .strong(),
+        );
+        if let Some(assessment) = &finding.assessment {
+            ui.label(&assessment.what_if);
+            if let Some(regenerate) = &assessment.regenerate {
+                ui.label(format!("Vuelve: {regenerate}."));
+            }
+            for reason in &assessment.reasons {
+                ui.label(format!("• {}", reason.detail));
+            }
+        } else {
+            ui.label("Informe antiguo sin evaluación: se trata como Revisar.");
+        }
     });
 }
 
@@ -300,14 +385,24 @@ fn copy_button98(ui: &mut egui::Ui, path: &str) -> bool {
         egui::vec2(11.0, 13.0),
     );
     painter.rect_filled(back, 0.0, paper);
-    painter.rect_stroke(back, 0.0, egui::Stroke::new(1.0_f32, ink), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        back,
+        0.0,
+        egui::Stroke::new(1.0_f32, ink),
+        egui::StrokeKind::Outside,
+    );
     // Front sheet, down-left, overlapping most of the back one.
     let front = egui::Rect::from_min_size(
         egui::pos2(rect.left(), rect.bottom() - 14.0),
         egui::vec2(11.0, 13.0),
     );
     painter.rect_filled(front, 0.0, paper);
-    painter.rect_stroke(front, 0.0, egui::Stroke::new(1.0_f32, ink), egui::StrokeKind::Outside);
+    painter.rect_stroke(
+        front,
+        0.0,
+        egui::Stroke::new(1.0_f32, ink),
+        egui::StrokeKind::Outside,
+    );
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -349,7 +444,11 @@ fn header_cell(
 ) -> bool {
     let mut clicked = false;
     cell(ui, width, HEADER_H, |ui| {
-        ui.label(egui::RichText::new(text).strong().color(egui::Color32::WHITE));
+        ui.label(
+            egui::RichText::new(text)
+                .strong()
+                .color(egui::Color32::WHITE),
+        );
         // The direction marker is a hand-painted triangle, not a
         // glyph: the default font renders ▲/▼ as an empty box.
         if let Some((_, Some(desc))) = sort {
@@ -368,8 +467,11 @@ fn header_cell(
             ));
         }
         if let Some((key, _)) = sort {
-            let response =
-                ui.interact(ui.max_rect(), egui::Id::new(("sort-header", key)), egui::Sense::click());
+            let response = ui.interact(
+                ui.max_rect(),
+                egui::Id::new(("sort-header", key)),
+                egui::Sense::click(),
+            );
             clicked = response.clicked();
             if response.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -377,6 +479,33 @@ fn header_cell(
         }
     });
     clicked
+}
+
+/// Explains what the recommended selection frees and how much remains in
+/// `Review`. Large caches (pnpm, Playwright) land here: the user must see
+/// that «Marcar seguros» frees little.
+fn recommended_note(app: &App) -> Option<String> {
+    let bytes_for = |recommendation: Recommendation| -> u64 {
+        app.findings
+            .iter()
+            .filter(|finding| finding.recommendation() == recommendation)
+            .map(|finding| finding.size_bytes)
+            .sum()
+    };
+    let review_items = app
+        .findings
+        .iter()
+        .filter(|finding| finding.recommendation() == Recommendation::Review)
+        .count();
+    if review_items == 0 {
+        return None;
+    }
+    Some(format!(
+        "Marcar seguros libera {}. Quedan {} elemento(s) en Revisar que suman {}. No se marcan solos.",
+        crate::util::human(bytes_for(Recommendation::Safe)),
+        review_items,
+        crate::util::human(bytes_for(Recommendation::Review)),
+    ))
 }
 
 fn actions_row(app: &mut App, ui: &mut egui::Ui) {
@@ -393,8 +522,8 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
             ) {
                 app.confirm_open = true;
             }
-            if widgets::button98(ui, "Marcar todo", egui::vec2(0.0, 24.0), true) {
-                app.checked = vec![true; app.findings.len()];
+            if widgets::button98(ui, "Marcar seguros", egui::vec2(0.0, 24.0), true) {
+                app.select_safe();
             }
             if widgets::button98(ui, "Desmarcar todo", egui::vec2(0.0, 24.0), true) {
                 app.checked = vec![false; app.findings.len()];

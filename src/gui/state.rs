@@ -5,6 +5,7 @@ use eframe::egui;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 
+use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
 use crate::domain::rule::Category;
 use crate::engine::{cleaner, deep, safety, scanner};
@@ -26,10 +27,7 @@ pub enum Msg {
     },
     /// Interim clean progress: items already processed and total
     /// planned, delivered repeatedly while the worker works.
-    Progress {
-        done: usize,
-        total: usize,
-    },
+    Progress { done: usize, total: usize },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -69,6 +67,8 @@ pub struct App {
     /// Live (done, total) of the running clean; `None` when idle or
     /// scanning (the scan total is unknown until it finishes).
     pub progress: Option<(usize, usize)>,
+    /// Finding shown in the detail panel (the row under the pointer).
+    pub detail: Option<usize>,
     /// Active table sort and direction; `None` keeps scan order.
     pub sort_key: Option<SortKey>,
     pub sort_desc: bool,
@@ -130,6 +130,7 @@ impl App {
             warnings: Vec::new(),
             checked: Vec::new(),
             progress: None,
+            detail: None,
             sort_key: None,
             sort_desc: false,
             order: Vec::new(),
@@ -156,6 +157,23 @@ impl App {
             .filter(|(_, &on)| on)
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// True when the finding may be selected. `Keep` is user data or a
+    /// hard-protected path.
+    pub fn is_selectable(&self, index: usize) -> bool {
+        self.findings.get(index).is_some_and(Finding::is_selectable)
+    }
+
+    /// Marks only the `Safe` findings; `Review` and `Keep` stay off.
+    pub fn select_safe(&mut self) {
+        self.checked = self
+            .findings
+            .iter()
+            .map(|finding| {
+                finding.is_selectable() && finding.recommendation() == Recommendation::Safe
+            })
+            .collect();
     }
 
     /// Flips or sets the table sort and recomputes the row order.
@@ -187,7 +205,11 @@ impl App {
                     SortKey::Size => findings[a].size_bytes.cmp(&findings[b].size_bytes),
                     SortKey::Modified => findings[a].modified.cmp(&findings[b].modified),
                 };
-                if desc { ord.reverse() } else { ord }
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             });
         }
         self.order = order;
@@ -212,6 +234,8 @@ impl App {
             .collect();
         scanner::dedupe_findings(&mut self.findings);
         self.checked = vec![false; self.findings.len()];
+        self.detail = None;
+        self.select_safe();
         self.rebuild_order();
         self.status = scan_status_summary(&self.findings, &self.warnings, origin);
     }
@@ -221,6 +245,7 @@ impl App {
         self.status = "Escaneando las categorías marcadas…".into();
         self.findings.clear();
         self.checked.clear();
+        self.detail = None;
         let categories: Vec<Category> = self.categories.iter().copied().collect();
         let whitelisted = self.load_whitelist();
         let (tx, rx) = mpsc::channel();
@@ -288,6 +313,7 @@ impl App {
         let items: Vec<Finding> = indices
             .iter()
             .filter_map(|&i| self.findings.get(i).cloned())
+            .filter(Finding::is_selectable)
             .collect();
         self.confirm_open = false;
         self.busy = true;
@@ -311,13 +337,10 @@ impl App {
                 let progress_tx = tx.clone();
                 let total = valid.len();
                 let _ = tx.send(Msg::Progress { done: 0, total });
-                let (moved_paths, bytes, move_errors) = cleaner::move_to_trash_with_progress(
-                    &valid,
-                    &SystemTrash,
-                    |done| {
+                let (moved_paths, bytes, move_errors) =
+                    cleaner::move_to_trash_with_progress(&valid, &SystemTrash, |done| {
                         let _ = progress_tx.send(Msg::Progress { done, total });
-                    },
-                );
+                    });
                 Ok((moved_paths, bytes, errors, move_errors))
             })();
 
@@ -367,7 +390,9 @@ impl App {
     /// latest one, so a burst of updates paints a single frame; the
     /// terminal message ends the round.
     pub fn poll_messages(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.receiver.as_ref() else { return };
+        let Some(rx) = self.receiver.as_ref() else {
+            return;
+        };
         let mut terminal = None;
         let mut disconnected = false;
         loop {
@@ -413,6 +438,7 @@ impl App {
                 self.receiver = None;
                 self.findings.retain(|f| !moved_paths.contains(&f.path));
                 self.checked = vec![false; self.findings.len()];
+                self.detail = None;
                 self.rebuild_order();
                 if errors.is_empty() {
                     self.status = format!(
@@ -478,9 +504,28 @@ fn scan_status_summary(findings: &[Finding], warnings: &[String], origin: &str) 
     if review > 0 {
         parts.push(format!("{review} Grande (> 2 GB)"));
     }
+    let safe = findings
+        .iter()
+        .filter(|f| f.recommendation() == Recommendation::Safe)
+        .count();
+    let cautious = findings
+        .iter()
+        .filter(|f| f.recommendation() == Recommendation::Review)
+        .count();
+    let protected = findings
+        .iter()
+        .filter(|f| f.recommendation() == Recommendation::Keep)
+        .count();
+    parts.push(format!("{safe} seguro(s)"));
+    if cautious > 0 {
+        parts.push(format!("{cautious} a revisar"));
+    }
+    if protected > 0 {
+        parts.push(format!("{protected} protegido(s)"));
+    }
 
     format!(
-        "{origin}: {} hallazgo(s) — {}. Marca los que quieras limpiar.",
+        "{origin}: {} hallazgo(s) — {}. Los seguros ya están marcados; revisa el resto.",
         findings.len(),
         parts.join(", "),
     )
@@ -510,7 +555,10 @@ impl App {
         if self.busy || self.findings.is_empty() || self.selection_line().is_none() {
             return self.status.clone();
         }
-        match self.status.strip_suffix(" Marca los que quieras limpiar.") {
+        match self
+            .status
+            .strip_suffix(" Los seguros ya están marcados; revisa el resto.")
+        {
             Some(base) => format!("{base}."),
             None => self.status.clone(),
         }

@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use crate::domain::assessment::{Recommendation, Value};
 use crate::domain::finding::{Finding, Kind};
 use crate::domain::rule::Category;
 use crate::presentation::labels;
@@ -27,9 +30,16 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
         } else {
             ""
         };
+        let (recommendation, recommendation_color) = match finding.recommendation() {
+            crate::domain::assessment::Recommendation::Safe => ("Seguro", "#007800"),
+            crate::domain::assessment::Recommendation::Review => ("Revisar", "#b88600"),
+            crate::domain::assessment::Recommendation::Keep => ("Conservar", "#a00000"),
+        };
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td><b style=\"color:{}\">{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape_html(&finding.rule_id),
+            recommendation_color,
+            recommendation,
             labels::category_label(finding.category),
             kind,
             human(finding.size_bytes),
@@ -40,6 +50,8 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
     }
 
     let categories_html = category_totals_html(findings);
+    let summary_html = recommendation_summary_html(findings);
+    let protected_html = protected_html(findings);
 
     let warnings_html = if warnings.is_empty() {
         String::new()
@@ -64,13 +76,14 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
                border: 2px solid; border-color: #dfdfdf #808080 #808080 #dfdfdf; }}
   .titlebar span {{ background: #c0c0c0; color: #000; padding: 0 8px; border: 2px solid; border-color: #fff #808080 #808080 #fff; }}
   .panel {{ background: #c0c0c0; border: 2px solid; border-color: #fff #808080 #808080 #fff; padding: 12px; margin-top: 12px; }}
+  h2 {{ font-size: 14px; margin: 8px 0 4px; }}
   .summary {{ display: flex; gap: 24px; }}
   .summary b {{ font-size: 20px; }}
   table {{ border-collapse: collapse; width: 100%; background: #fff; font-size: 13px; }}
   th {{ background: #000080; color: #fff; text-align: left; padding: 4px 8px; font-weight: normal; }}
   td {{ padding: 4px 8px; border-bottom: 1px solid #d8d8d8; word-break: break-all; }}
   tr:nth-child(even) td {{ background: #f0f0f0; }}
-  td:nth-child(4) {{ text-align: right; white-space: nowrap; }}
+  td:nth-child(5) {{ text-align: right; white-space: nowrap; }}
   .chip {{ background: #b88600; color: #fff; padding: 1px 6px; white-space: nowrap; }}
   .cats {{ margin-top: 8px; font-size: 13px; }}
   .nota {{ margin-top: 10px; font-size: 12px; }}
@@ -85,16 +98,19 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
   <div><b>{}</b><br>en total</div>
   <div><b>{}</b><br>avisos</div>
 </div>
+{summary_html}
 <div class="panel">
   <table>
-    <thead><tr><th>Regla</th><th>Categoría</th><th>Tipo</th><th>Tamaño</th><th>Modificado</th><th>Ruta</th><th>Aviso</th></tr></thead>
+    <thead><tr><th>Regla</th><th>Recomendación</th><th>Categoría</th><th>Tipo</th><th>Tamaño</th><th>Modificado</th><th>Ruta</th><th>Aviso</th></tr></thead>
     <tbody>{rows}</tbody>
   </table>
   <div class="cats">{categories_html}</div>
 </div>
+{protected_html}
 {warnings_html}
 <p class="nota">Generado el {} por Rusty-Cleaner {}. Informe de solo lectura: ningún archivo fue modificado.
-Para limpiar, usa <code>rusty-cleaner clean --from informe.json</code>.</p>
+Para limpiar, usa <code>rusty-cleaner clean --from informe.json</code>.
+Puedes restaurar lo movido desde la Papelera de reciclaje de Windows.</p>
 </body>
 </html>
 "#,
@@ -103,6 +119,101 @@ Para limpiar, usa <code>rusty-cleaner clean --from informe.json</code>.</p>
         warnings.len(),
         generated.format("%Y-%m-%d %H:%M"),
         env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// Totals by recommendation and by value, plus the recoverable/liberated
+/// distinction. `Keep` is never counted as recoverable.
+fn recommendation_summary_html(findings: &[Finding]) -> String {
+    let mut by_recommendation: BTreeMap<Recommendation, (usize, u64)> = BTreeMap::new();
+    let mut by_value: BTreeMap<Value, (usize, u64)> = BTreeMap::new();
+    for finding in findings {
+        let recommendation = finding.recommendation();
+        let entry = by_recommendation.entry(recommendation).or_default();
+        entry.0 += 1;
+        entry.1 += finding.size_bytes;
+
+        let value = finding
+            .assessment
+            .as_ref()
+            .map(|assessment| assessment.value)
+            .unwrap_or(Value::Unknown);
+        let entry = by_value.entry(value).or_default();
+        entry.0 += 1;
+        entry.1 += finding.size_bytes;
+    }
+
+    let recommendation_items: String = [
+        Recommendation::Safe,
+        Recommendation::Review,
+        Recommendation::Keep,
+    ]
+    .iter()
+    .filter_map(|recommendation| {
+        by_recommendation.get(recommendation).map(|(count, bytes)| {
+            format!(
+                "<li>{}: {count} hallazgo(s), {}</li>",
+                labels::recommendation_label(Some(*recommendation)),
+                human(*bytes)
+            )
+        })
+    })
+    .collect();
+
+    let value_items: String = by_value
+        .iter()
+        .map(|(value, (count, bytes))| {
+            format!(
+                "<li>{}: {count} hallazgo(s), {}</li>",
+                labels::value_label(*value),
+                human(*bytes)
+            )
+        })
+        .collect();
+
+    let recoverable: u64 = by_recommendation
+        .iter()
+        .filter(|(recommendation, _)| **recommendation != Recommendation::Keep)
+        .map(|(_, (_, bytes))| *bytes)
+        .sum();
+
+    format!(
+        "<div class=\"panel\"><h2>Resumen por recomendación</h2><ul>{recommendation_items}</ul>\
+         <h2>Resumen por valor</h2><ul>{value_items}</ul>\
+         <p><b>Espacio recuperable:</b> {} (a la Papelera). \
+         <b>Espacio liberado:</b> 0 B hasta vaciar la Papelera.</p></div>",
+        human(recoverable)
+    )
+}
+
+/// Findings marked `Keep`: shown with the reason, never as cleanable.
+fn protected_html(findings: &[Finding]) -> String {
+    let protected: Vec<&Finding> = findings
+        .iter()
+        .filter(|finding| finding.recommendation() == Recommendation::Keep)
+        .collect();
+    if protected.is_empty() {
+        return String::new();
+    }
+    let items: String = protected
+        .iter()
+        .map(|finding| {
+            let reason = finding
+                .assessment
+                .as_ref()
+                .map(|assessment| assessment.what_if.as_str())
+                .unwrap_or("Informe antiguo sin evaluación: se trata como Revisar.");
+            format!(
+                "<li><code>{}</code> — {}</li>",
+                escape_html(&finding.path),
+                escape_html(reason)
+            )
+        })
+        .collect();
+    format!(
+        "<div class=\"panel\"><h2>Protegidos (no limpiar)</h2>\
+         <p>Estos hallazgos no se pueden limpiar desde la app. Se listan para que sepas qué se conserva.</p>\
+         <ul>{items}</ul></div>"
     )
 }
 
@@ -152,6 +263,7 @@ mod tests {
             size_bytes: 1,
             review: false,
             modified: None,
+            assessment: None,
         };
         let page = html(&[finding], &[]);
         assert!(!page.contains("<script>alert(1)"));
@@ -178,6 +290,7 @@ mod tests {
             size_bytes: 3 * 1024 * 1024 * 1024,
             review: true,
             modified: None,
+            assessment: None,
         };
         let page = html(&[finding], &[]);
         assert!(page.contains("Temporales"));

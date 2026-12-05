@@ -33,9 +33,7 @@ fn friendly_trash_error(raw: &str) -> String {
             "está en uso por otro proceso ({IN_USE}); cierra la aplicación que lo tiene abierto e inténtalo de nuevo"
         )
     } else if raw.contains(DENIED) {
-        format!(
-            "acceso denegado ({DENIED}); está en uso o requiere permisos adicionales"
-        )
+        format!("acceso denegado ({DENIED}); está en uso o requiere permisos adicionales")
     } else if let Some(start) = raw.find("description: \"") {
         let after = &raw[start + "description: \"".len()..];
         let inner = after.trim_end_matches("\" }");
@@ -83,7 +81,10 @@ mod tests {
 
     #[test]
     fn plain_text_passes_through() {
-        assert_eq!(friendly_trash_error("fallo simulado: C:\\x"), "fallo simulado: C:\\x");
+        assert_eq!(
+            friendly_trash_error("fallo simulado: C:\\x"),
+            "fallo simulado: C:\\x"
+        );
     }
 }
 

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 
+use crate::domain::assessment::{Assessment, Recommendation};
 use crate::domain::rule::Category;
 
 /// Detected item kind.
@@ -37,4 +38,25 @@ pub struct Finding {
     pub review: bool,
     /// Most recent modification date, if readable.
     pub modified: Option<SystemTime>,
+    /// Explainable assessment. Old reports do not carry it and are treated
+    /// as `Review` by the cleaner.
+    #[serde(default)]
+    pub assessment: Option<Assessment>,
+}
+
+impl Finding {
+    /// Recommendation of the finding. Old reports without an assessment
+    /// are treated as `Review`: never preselected, but cleanable.
+    pub fn recommendation(&self) -> Recommendation {
+        self.assessment
+            .as_ref()
+            .map(|assessment| assessment.recommendation)
+            .unwrap_or(Recommendation::Review)
+    }
+
+    /// True when the finding can be selected for cleaning. `Keep` is
+    /// reserved for user data and hard-protected paths.
+    pub fn is_selectable(&self) -> bool {
+        self.recommendation() != Recommendation::Keep
+    }
 }

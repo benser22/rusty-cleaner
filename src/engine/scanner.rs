@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use crate::domain::finding::{Finding, Kind};
 use crate::domain::rule::{self, Category, Rule, Special};
 use crate::engine::safety;
+use crate::engine::score;
 
 const MAX_DEPTH: u32 = 24;
 
@@ -349,7 +350,7 @@ pub fn collect(rule: &Rule, base: &Path, warnings: &mut Vec<String>) -> Option<F
         Kind::Directory => walk(base, warnings, 0).unwrap_or((0, meta.modified().ok())),
     };
 
-    Some(Finding {
+    let mut finding = Finding {
         rule_id: rule.id.clone(),
         app: rule.app.clone(),
         category: Some(rule.category),
@@ -358,7 +359,10 @@ pub fn collect(rule: &Rule, base: &Path, warnings: &mut Vec<String>) -> Option<F
         size_bytes,
         review: is_review(size_bytes),
         modified,
-    })
+        assessment: None,
+    };
+    finding.assessment = Some(score::assess_fixed(rule, &finding));
+    Some(finding)
 }
 
 /// True when the size crosses the review threshold (2 GB).
@@ -416,7 +420,7 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::rule::{Category, DeepRule, Risk};
+    use crate::domain::rule::{Category, DeepRule, Protection, Risk, RuleClass};
     use std::collections::BTreeMap;
     use tempfile::TempDir;
 
@@ -429,6 +433,11 @@ mod tests {
             justify: "hallazgo de prueba".into(),
             paths: vec![root.display().to_string()],
             risk: Risk::Low,
+            class: RuleClass::OrphanData,
+            value: None,
+            native_command: None,
+            requires_admin: false,
+            protection: Protection::None,
             min_age: None,
             deep: DeepRule::default(),
             special: None,
@@ -444,6 +453,11 @@ mod tests {
             justify: "hallazgo de prueba".into(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
             risk: Risk::Low,
+            class: RuleClass::InstantCache,
+            value: None,
+            native_command: None,
+            requires_admin: false,
+            protection: Protection::None,
             min_age: None,
             deep: DeepRule::default(),
             special: None,
