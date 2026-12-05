@@ -195,7 +195,7 @@ fn scan_app_dir(
             continue;
         }
         if is_cache_dir(&lower, &parent) {
-            if let Some(finding) = report(ctx, inventory, &app_name, &child, warnings) {
+            if let Some(finding) = report(ctx, inventory, app_name, &child, warnings) {
                 findings.push(finding);
             }
             // Never descend into a reported cache: nested duplicates
