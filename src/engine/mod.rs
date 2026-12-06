@@ -11,3 +11,4 @@ pub mod safety;
 pub mod scanner;
 pub mod score;
 pub mod shortcut;
+pub mod sniff;

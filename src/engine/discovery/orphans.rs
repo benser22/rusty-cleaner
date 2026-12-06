@@ -15,7 +15,7 @@ use crate::domain::assessment::{Assessment, Reason, Recommendation, Signal, Valu
 use crate::domain::finding::Finding;
 use crate::domain::rule::{self, Category};
 use crate::engine::inventory::Inventory;
-use crate::engine::{protect, safety, scanner, score};
+use crate::engine::{protect, safety, scanner, score, sniff};
 
 /// Rule id of every finding produced here.
 const RULE_ID: &str = "discovery-orphans";
@@ -408,7 +408,8 @@ fn witnesses_score(count: usize) -> i16 {
     WITNESS_BASE_SCORE + WITNESS_STEP_SCORE * (count as i16 - 1)
 }
 
-/// First-level probe for user data inside the candidate folder.
+/// First-level probe for user data inside the candidate folder: file
+/// names and, when the name says nothing, the content's magic number.
 fn contains_user_data(app_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(app_dir) else {
         return false;
@@ -427,6 +428,10 @@ fn contains_user_data(app_dir: &Path) -> bool {
                 if USER_DATA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()) {
                     return true;
                 }
+            }
+            // The name says nothing: ask the content itself.
+            if sniff::is_user_content(&path) {
+                return true;
             }
         }
     }
@@ -778,6 +783,31 @@ mod tests {
             assessment.score,
             Some(WITNESS_BASE_SCORE + WITNESS_STEP_SCORE)
         );
+    }
+
+    #[test]
+    fn sniffed_document_inside_marks_keep() {
+        let fx = Fixture::new();
+        // No user-data extension: only the magic number reveals it.
+        fx.file(
+            &fx.app("APPDATA", "leftoverapp/backup.dat"),
+            b"%PDF-1.7 texto",
+        );
+
+        let findings = fx.scan(vec![]);
+        let assessment = findings[0].assessment.as_ref().unwrap();
+        assert_eq!(assessment.recommendation, Recommendation::Keep);
+        assert_eq!(assessment.value, Value::UserData);
+    }
+
+    #[test]
+    fn sniffed_executable_inside_is_not_user_data() {
+        let fx = Fixture::new();
+        fx.file(&fx.app("APPDATA", "leftoverapp/tool.bin"), b"MZ\x90\x00");
+
+        let findings = fx.scan(vec![]);
+        let assessment = findings[0].assessment.as_ref().unwrap();
+        assert_eq!(assessment.recommendation, Recommendation::Review);
     }
 
     #[test]
