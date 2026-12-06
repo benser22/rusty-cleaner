@@ -5,6 +5,7 @@ pub mod cleaner;
 pub mod deep;
 pub mod discovery;
 pub mod inventory;
+pub mod leftovers;
 pub mod protect;
 pub mod safety;
 pub mod scanner;

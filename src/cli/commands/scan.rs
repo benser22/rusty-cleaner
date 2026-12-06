@@ -6,9 +6,8 @@ use std::time::SystemTime;
 
 use crate::cli::args::{CategoryArg, Format, RecommendationArg};
 use crate::cli::output::emit;
-use crate::domain::finding::Finding;
 use crate::domain::rule::{self, Category};
-use crate::engine::{deep, discovery, inventory, safety, scanner};
+use crate::engine::{discovery, inventory, leftovers, safety, scanner};
 use crate::ports::env;
 use crate::storage::whitelist;
 
@@ -115,13 +114,16 @@ pub fn run(options: Options) {
     if categories.contains(&Category::AppLeftover) {
         if let Some(inventory) = inventory.as_ref() {
             let whitelisted = whitelist::load_from(&whitelist::default_path().unwrap_or_default());
-            findings.extend(app_leftover_findings(
+            let options = leftovers::Options {
+                app: app.as_deref(),
+                excludes: &excludes,
+                whitelisted: &whitelisted,
+                excluded: &excluded,
+            };
+            findings.extend(leftovers::scan(
                 &context,
                 inventory,
-                app.as_deref(),
-                &excludes,
-                &whitelisted,
-                &excluded,
+                &options,
                 &mut warnings,
             ));
         }
@@ -133,58 +135,6 @@ pub fn run(options: Options) {
     }
     print_warnings(&warnings);
     emit(&findings, &warnings, format, output, explain);
-}
-
-/// Deep catalog leftovers plus generic orphans. `--app` limits the scan
-/// to one catalog app, so generic discovery does not run in that case.
-fn app_leftover_findings(
-    context: &scanner::ScanContext<'_>,
-    inventory: &inventory::Inventory,
-    app: Option<&str>,
-    excludes: &[String],
-    whitelisted: &[String],
-    excluded: &[String],
-    warnings: &mut Vec<String>,
-) -> Vec<Finding> {
-    let user_excludes: Vec<String> = excludes
-        .iter()
-        .map(|path| rule::expand_path(path, context.vars).display().to_string())
-        .collect();
-    let deep_findings = deep::scan_deep(context.vars, app, &user_excludes, whitelisted, warnings);
-    summarize_not_cleanable(&deep_findings, warnings);
-    let mut findings = deep::orphan_findings(&deep_findings);
-
-    if app.is_none() {
-        findings.extend(
-            discovery::orphans::scan(context, inventory, warnings)
-                .into_iter()
-                .filter(|finding| !safety::is_excluded(&finding.path, excluded)),
-        );
-    }
-    findings
-}
-
-/// Counts what the deep engine saw but did not turn into cleanable
-/// findings, so the evidence stays visible in the console.
-fn summarize_not_cleanable(deep_findings: &[deep::DeepFinding], warnings: &mut Vec<String>) {
-    let residual = deep_findings
-        .iter()
-        .filter(|finding| finding.status == deep::OrphanStatus::Residual)
-        .count();
-    let unverified = deep_findings
-        .iter()
-        .filter(|finding| finding.status == deep::OrphanStatus::Unverified)
-        .count();
-    if residual > 0 {
-        warnings.push(format!(
-            "{residual} hallazgo(s) con la app aún instalada: se listan como evidencia, no se pueden limpiar"
-        ));
-    }
-    if unverified > 0 {
-        warnings.push(format!(
-            "{unverified} hallazgo(s) sin prueba de desinstalación: no se recomienda borrarlos"
-        ));
-    }
 }
 
 fn check_known_app(app: Option<&str>) {
@@ -232,38 +182,6 @@ fn print_warnings(warnings: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::fs;
-    use tempfile::TempDir;
-
-    fn fixture() -> (TempDir, BTreeMap<String, String>) {
-        let tmp = TempDir::new().unwrap();
-        let mut vars = BTreeMap::new();
-        for (key, dir) in [
-            ("APPDATA", "Roaming"),
-            ("LOCALAPPDATA", "Local"),
-            ("USERPROFILE", "Perfil"),
-            ("PROGRAMDATA", "PD"),
-        ] {
-            let path = tmp.path().join(dir);
-            fs::create_dir_all(&path).unwrap();
-            vars.insert(key.to_string(), path.display().to_string());
-        }
-        (tmp, vars)
-    }
-
-    fn leftover_findings(app: Option<&str>) -> Vec<Finding> {
-        let (_tmp, vars) = fixture();
-        let app_dir = PathBuf::from(&vars["APPDATA"]).join("leftoverapp");
-        fs::create_dir_all(&app_dir).unwrap();
-        fs::write(app_dir.join("data.bin"), b"x").unwrap();
-        let context = scanner::ScanContext {
-            vars: &vars,
-            now: SystemTime::now(),
-        };
-        let inventory = inventory::Inventory::build(Vec::new());
-        app_leftover_findings(&context, &inventory, app, &[], &[], &[], &mut Vec::new())
-    }
 
     #[test]
     fn no_selection_means_every_category() {
@@ -289,27 +207,5 @@ mod tests {
     fn explicit_categories_are_respected() {
         let resolved = resolve_categories(vec![CategoryArg::Temp, CategoryArg::DevCache], false);
         assert_eq!(resolved, vec![Category::Temp, Category::DevCache]);
-    }
-
-    #[test]
-    fn generic_orphans_join_app_leftover_findings() {
-        let findings = leftover_findings(None);
-        assert!(
-            findings
-                .iter()
-                .any(|finding| finding.rule_id == "discovery-orphans"),
-            "{findings:?}"
-        );
-    }
-
-    #[test]
-    fn app_filter_skips_generic_orphans() {
-        let findings = leftover_findings(Some("discord"));
-        assert!(
-            !findings
-                .iter()
-                .any(|finding| finding.rule_id == "discovery-orphans"),
-            "{findings:?}"
-        );
     }
 }

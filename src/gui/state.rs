@@ -9,7 +9,7 @@ use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
 use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
-use crate::engine::{cleaner, deep, discovery, inventory, safety, scanner};
+use crate::engine::{cleaner, discovery, inventory, leftovers, safety, scanner};
 use crate::ports::{env, trash::SystemTrash};
 use crate::storage::whitelist;
 use crate::util;
@@ -260,6 +260,14 @@ impl App {
             let mut findings = Vec::new();
             let mut warnings = Vec::new();
 
+            // Built once: cache discovery and orphan discovery share it.
+            let inventory = (categories.contains(&Category::AppCache)
+                || categories.contains(&Category::AppLeftover))
+            .then(|| inventory::collect(&vars));
+            if let Some(inventory) = inventory.as_ref() {
+                warnings.extend(inventory.warnings.iter().cloned());
+            }
+
             // Shallow categories: fixed rules, measured read-only.
             let shallow: Vec<Category> = categories
                 .iter()
@@ -276,38 +284,34 @@ impl App {
                 // Generic discovery: only with the app caches
                 // category selected.
                 if shallow.contains(&Category::AppCache) {
-                    let inventory = inventory::collect(&vars);
-                    findings.extend(discovery::caches::scan(&context, &inventory, &mut warnings));
-                    findings.extend(discovery::logs::scan(&context, &inventory, &mut warnings));
+                    if let Some(inventory) = inventory.as_ref() {
+                        findings.extend(discovery::caches::scan(
+                            &context,
+                            inventory,
+                            &mut warnings,
+                        ));
+                        findings.extend(discovery::logs::scan(&context, inventory, &mut warnings));
+                    }
                 }
             }
 
-            // Restos of apps: the deep footprint engine; only orphans
-            // become cleanable findings.
+            // Restos of apps: the deep footprint engine plus generic
+            // orphans, shared with the CLI. The GUI has no app filter.
             if categories.contains(&Category::AppLeftover) {
-                // The deep engine always sees the whole catalog: no
-                // app filter in the GUI.
-                let deep_findings =
-                    deep::scan_deep(&vars, None, &whitelisted, &whitelisted, &mut warnings);
-                let residual = deep_findings
-                    .iter()
-                    .filter(|f| f.status == deep::OrphanStatus::Residual)
-                    .count();
-                let unverified = deep_findings
-                    .iter()
-                    .filter(|f| f.status == deep::OrphanStatus::Unverified)
-                    .count();
-                if residual > 0 {
-                    warnings.push(format!(
-                        "{residual} hallazgo(s) con la app aún instalada: solo evidencia, no se limpian"
+                if let Some(inventory) = inventory.as_ref() {
+                    let options = leftovers::Options {
+                        app: None,
+                        excludes: &whitelisted,
+                        whitelisted: &whitelisted,
+                        excluded: &whitelisted,
+                    };
+                    findings.extend(leftovers::scan(
+                        &context,
+                        inventory,
+                        &options,
+                        &mut warnings,
                     ));
                 }
-                if unverified > 0 {
-                    warnings.push(format!(
-                        "{unverified} hallazgo(s) sin prueba de desinstalación: no se recomienda borrarlos"
-                    ));
-                }
-                findings.extend(deep::orphan_findings(&deep_findings));
             }
 
             let _ = tx.send(Msg::Scan { findings, warnings });
