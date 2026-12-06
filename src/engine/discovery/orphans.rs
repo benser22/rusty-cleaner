@@ -47,6 +47,19 @@ const SHARED_ROOTS: &[&str] = &[
     "usoshared",
     "whesvc",
     "ssh",
+    // Windows services and virtualized system data.
+    "comms",
+    "connecteddevicesplatform",
+    "elevateddiagnostics",
+    "inethistory",
+    "peerdistrepub",
+    "placeholdertilelogofolder",
+    "publishers",
+    "toastnotificationmanagercompat",
+    "virtualstore",
+    // Shared installers and setup data; the installers engine owns them.
+    "common",
+    "visual studio setup",
     // Shared home roots; catalog rules cover their known caches.
     ".cache",
     ".config",
@@ -81,20 +94,80 @@ fn is_shared_root(name: &str) -> bool {
 /// Vendor roots that stay visible but never cleanable: one folder holds the
 /// data of several products, so cleaning it would delete too much.
 const VENDOR_ROOTS: &[&str] = &[
+    "adobe",
     "amd",
     "apple",
+    "awstoolkit",
+    "e2esoft",
     "electronic arts",
     "hp",
+    "hpe",
     "iobit",
+    "mozilla",
+    "openai",
     "origin",
+    "proton",
     "reincubate",
     "samsung",
+    "soliddocuments",
     "vs revo group",
     "windows app certification kit",
 ];
 
 fn is_vendor_root(name: &str) -> bool {
     VENDOR_ROOTS.contains(&normalize_name(name).as_str())
+}
+
+/// Data folders of active developer tools. The catalog cleans their known
+/// caches; the root folder itself stays. Kept, never cleanable.
+const DEV_ROOTS: &[&str] = &[
+    "biome",
+    "biomejs",
+    "cagent",
+    "chrome devtools mcp",
+    "cloud code",
+    "docker secrets engine",
+    "go",
+    "goimports",
+    "gopls",
+    "icube remote ssh",
+    "mcp auth",
+    "ms ad",
+    "ms playwright go",
+    "ms playwright mcp",
+    "ngrok",
+    "node addon native custom loader",
+    "npm",
+    "npm cache",
+    "pi",
+    "prisma",
+    "swc",
+    "xdg config",
+];
+
+fn is_dev_root(name: &str) -> bool {
+    DEV_ROOTS.contains(&normalize_name(name).as_str())
+}
+
+/// Reason to keep a shared, multi-product or developer-tool root. `None`
+/// leaves the folder in the normal generic assessment.
+fn keep_reason(name: &str) -> Option<&'static str> {
+    if is_vendor_root(name) {
+        Some("Datos de un fabricante con varios productos. Consérvalos y limpia cada app por separado.")
+    } else if is_dev_root(name) {
+        Some("Datos de una herramienta de desarrollo. Consérvalos; sus cachés se limpian desde el catálogo.")
+    } else {
+        None
+    }
+}
+
+/// Updater downloads and per-tool Node caches are not app data. A later
+/// `installers` engine owns them; the orphan walk skips them.
+fn is_tool_cache(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["-updater", "_updater", "-nodejs", "_nodejs"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 /// Independent witnesses required to report a leftover.
@@ -178,7 +251,7 @@ fn app_dirs(root: &Path, dot_only: bool, warnings: &mut Vec<String>) -> Vec<Path
         if dot_only && !name.starts_with('.') {
             continue;
         }
-        if is_shared_root(name) {
+        if is_shared_root(name) || is_tool_cache(name) {
             continue;
         }
         dirs.push(path);
@@ -228,7 +301,7 @@ fn report(
     if witnesses.len() < MIN_WITNESSES {
         return None;
     }
-    let vendor_root = is_vendor_root(&name);
+    let kept = keep_reason(&name);
 
     let (kind, size_bytes, modified) = scanner::measure(app_dir, warnings)?;
     let mut signals = vec![Signal::AppAbsent, Signal::OrphanEvidence];
@@ -253,7 +326,7 @@ fn report(
         modified,
         assessment: None,
     };
-    finding.assessment = Some(assess(&finding, &signals, &witnesses, vendor_root));
+    finding.assessment = Some(assess(&finding, &signals, &witnesses, kept));
     Some(finding)
 }
 
@@ -264,7 +337,7 @@ fn assess(
     finding: &Finding,
     signals: &[Signal],
     witnesses: &[(&'static str, String)],
-    vendor_root: bool,
+    kept: Option<&'static str>,
 ) -> Assessment {
     let mut assessment = score::assess_generic(finding, signals);
     let user_data = contains_user_data(&PathBuf::from(&finding.path));
@@ -273,12 +346,13 @@ fn assess(
     // The generic walk has no verified anchors: cap at `Review`.
     assessment.recommendation = Recommendation::Review.max(assessment.recommendation);
 
-    if vendor_root {
+    if let Some(what_if) = kept {
         assessment.recommendation = Recommendation::Keep;
-        assessment.what_if = "Datos de un fabricante con varios productos. Consérvalos y limpia cada app por separado.".into();
+        assessment.what_if = what_if.into();
         assessment.reasons.push(Reason {
             code: Signal::SharedRoot,
-            detail: "Raíz de fabricante con varios productos: no es una sola app.".into(),
+            detail: "Raíz compartida de varios productos o de una herramienta: no es una sola app."
+                .into(),
             weight: 0,
         });
     }
@@ -521,6 +595,65 @@ mod tests {
         }
 
         let findings = fx.scan(vec![]);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn updater_and_node_caches_are_skipped() {
+        let fx = Fixture::new();
+        for name in ["app-updater", "tool_nodejs", "nextjs-nodejs"] {
+            fx.file(&fx.app("LOCALAPPDATA", &format!("{name}/data.bin")), b"x");
+        }
+
+        let findings = fx.scan(vec![]);
+
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn more_vendor_roots_are_keep() {
+        let fx = Fixture::new();
+        fx.file(&fx.app("APPDATA", "Adobe/data.bin"), b"x");
+        fx.file(&fx.app("APPDATA", "Mozilla/data.bin"), b"x");
+
+        let findings = fx.scan(vec![]);
+
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|finding| finding
+            .assessment
+            .as_ref()
+            .is_some_and(|assessment| assessment.recommendation == Recommendation::Keep)));
+    }
+
+    #[test]
+    fn developer_tool_roots_are_keep() {
+        let fx = Fixture::new();
+        fx.file(&fx.app("LOCALAPPDATA", "gopls/data.bin"), b"x");
+        fx.file(&fx.app("APPDATA", "npm/data.bin"), b"x");
+
+        let findings = fx.scan(vec![]);
+
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|finding| finding
+            .assessment
+            .as_ref()
+            .is_some_and(|assessment| assessment.recommendation == Recommendation::Keep)));
+    }
+
+    #[test]
+    fn system_roots_are_skipped() {
+        let fx = Fixture::new();
+        for name in [
+            "Comms",
+            "VirtualStore",
+            "PeerDistRepub",
+            "ConnectedDevicesPlatform",
+        ] {
+            fx.file(&fx.app("LOCALAPPDATA", &format!("{name}/data.bin")), b"x");
+        }
+
+        let findings = fx.scan(vec![]);
+
         assert!(findings.is_empty(), "{findings:?}");
     }
 
