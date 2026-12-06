@@ -57,7 +57,7 @@ pub fn run(options: Options) -> i32 {
 
 fn json(inventory: &Inventory) -> String {
     let report = AppsReport {
-        schema_version: 1,
+        schema_version: 2,
         tool: env!("CARGO_PKG_VERSION"),
         generated_at: chrono::Local::now().to_rfc3339(),
         apps: &inventory.apps,

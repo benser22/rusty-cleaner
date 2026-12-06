@@ -14,6 +14,7 @@ use crate::domain::app::{AppRecord, AppSource};
 
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const APP_PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
+const APP_MODEL_PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
 
 /// Apps registered in HKLM/HKCU, both 64-bit and 32-bit views.
 pub fn installed_apps(
@@ -39,6 +40,90 @@ pub fn installed_apps(
         read_app_paths(hive, label, view, &windows_dirs, &mut records, warnings);
     }
     records
+}
+
+/// MSIX and Microsoft Store packages installed for the current user.
+pub fn store_apps(warnings: &mut Vec<String>) -> Vec<AppRecord> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Some(key) = open(&hkcu, APP_MODEL_PACKAGES, KEY_READ, "HKCU", warnings) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for subkey_name in key.enum_keys().filter_map(Result::ok) {
+        let Ok(subkey) = key.open_subkey(&subkey_name) else {
+            continue;
+        };
+        if let Some(record) = store_record(&subkey, &subkey_name) {
+            records.push(record);
+        }
+    }
+    records
+}
+
+fn store_record(key: &RegKey, subkey_name: &str) -> Option<AppRecord> {
+    let family = string_value(key, "PackageFamilyName")
+        .or_else(|| string_value(key, "PackageFullName"))
+        .unwrap_or_else(|| subkey_name.to_string());
+    // The identity is the part before the publisher hash. Package names
+    // cannot contain `_`, so the first segment is the identity.
+    let identity = family.split('_').next()?;
+    if looks_like_guid(identity) {
+        return None;
+    }
+    let name = humanize_package_name(identity);
+    if name.is_empty() {
+        return None;
+    }
+    let install_location =
+        string_value(key, "PackageRootFolder").and_then(|text| clean_path(&text));
+    Some(AppRecord {
+        name,
+        version: None,
+        install_location,
+        executable: None,
+        source: AppSource::Store,
+    })
+}
+
+/// Turns `SamsungElectronics.QuickShare` into `Samsung Electronics Quick Share`
+/// and `HPPrinterControl` into `HP Printer Control`, so whole-word matching
+/// finds `Samsung` and `HP`.
+fn humanize_package_name(identity: &str) -> String {
+    let chars: Vec<char> = identity.chars().collect();
+    let mut out = String::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '.' | '_' | '-') {
+            push_space(&mut out);
+            continue;
+        }
+        if ch.is_uppercase() {
+            let previous = index.checked_sub(1).map(|i| chars[i]);
+            let next = chars.get(index + 1);
+            let after_lower = previous.is_some_and(|ch| ch.is_lowercase());
+            let after_acronym = previous.is_some_and(|ch| ch.is_uppercase() || ch.is_ascii_digit())
+                && next.is_some_and(|ch| ch.is_lowercase());
+            if after_lower || after_acronym {
+                push_space(&mut out);
+            }
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// Store identities that start with a GUID carry no app name.
+fn looks_like_guid(identity: &str) -> bool {
+    identity.len() == 36
+        && identity.chars().enumerate().all(|(index, ch)| match index {
+            8 | 13 | 18 | 23 => ch == '-',
+            _ => ch.is_ascii_hexdigit(),
+        })
+}
+
+fn push_space(out: &mut String) {
+    if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+    }
 }
 
 fn read_uninstall(
@@ -211,6 +296,36 @@ mod tests {
     #[test]
     fn non_executable_icons_are_ignored() {
         assert_eq!(icon_executable(r"C:\Apps\Thing\thing.ico"), None);
+    }
+
+    #[test]
+    fn package_names_split_camel_case_and_dots() {
+        assert_eq!(
+            humanize_package_name("SamsungElectronics.QuickShare"),
+            "Samsung Electronics Quick Share"
+        );
+        assert_eq!(
+            humanize_package_name("Microsoft.WindowsCalculator"),
+            "Microsoft Windows Calculator"
+        );
+        assert_eq!(
+            humanize_package_name("MicrosoftWindows.Client.CBS"),
+            "Microsoft Windows Client CBS"
+        );
+        assert_eq!(
+            humanize_package_name("AD2F1837.HPPrinterControl"),
+            "AD2F1837 HP Printer Control"
+        );
+        assert_eq!(
+            humanize_package_name("Microsoft.AV1VideoExtension"),
+            "Microsoft AV1 Video Extension"
+        );
+    }
+
+    #[test]
+    fn guid_store_identities_are_ignored() {
+        assert!(looks_like_guid("1527c705-839a-4832-9118-54d4bd6a0c89"));
+        assert!(!looks_like_guid("SamsungElectronics.QuickShare"));
     }
 
     #[test]

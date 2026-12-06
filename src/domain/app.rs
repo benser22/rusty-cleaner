@@ -19,6 +19,10 @@ pub enum AppSource {
     Shortcut,
     /// Process running right now.
     Process,
+    /// App installed by a package manager (Scoop, Chocolatey, WinGet).
+    Package,
+    /// MSIX or Microsoft Store package.
+    Store,
 }
 
 impl AppSource {
@@ -28,6 +32,8 @@ impl AppSource {
             AppSource::AppPath => "App Paths",
             AppSource::Shortcut => "acceso directo",
             AppSource::Process => "proceso",
+            AppSource::Package => "paquete",
+            AppSource::Store => "Store",
         }
     }
 }

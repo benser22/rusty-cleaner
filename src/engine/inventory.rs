@@ -55,11 +55,14 @@ impl Inventory {
             merge_record(&mut apps[index], record.clone());
         }
 
-        // Shortcuts and processes only add evidence.
-        for record in records
-            .iter()
-            .filter(|record| matches!(record.source, AppSource::Shortcut | AppSource::Process))
-        {
+        // Shortcuts, processes and package sources add evidence; they create
+        // an entry only when nothing else matches.
+        for record in records.iter().filter(|record| {
+            matches!(
+                record.source,
+                AppSource::Shortcut | AppSource::Process | AppSource::Package | AppSource::Store
+            )
+        }) {
             let Some(index) = find_evidence_target(&apps, record) else {
                 push_new(&mut apps, record.clone());
                 continue;
@@ -105,19 +108,39 @@ impl Inventory {
         if normalized.is_empty() {
             return None;
         }
-        self.apps.iter().position(|app| {
-            app.normalized == normalized
-                || (normalized.len() >= 4
-                    && (app.normalized.contains(&normalized)
-                        || normalized.contains(&app.normalized)))
-        })
+        self.apps
+            .iter()
+            .position(|app| name_matches(app, &normalized))
     }
+}
+
+/// True when a normalized name identifies the app: the same name, the same
+/// name without separators (`DockerDesktop` == `Docker Desktop`) or the same
+/// run of whole words (`AMD` finds `AMD Software`).
+fn name_matches(app: &InstalledApp, normalized: &str) -> bool {
+    if app.normalized == normalized {
+        return true;
+    }
+    if compact(&app.normalized) == compact(normalized) {
+        return true;
+    }
+    let app_tokens: Vec<&str> = app.normalized.split(' ').collect();
+    let needle_tokens: Vec<&str> = normalized.split(' ').collect();
+    app_tokens
+        .windows(needle_tokens.len())
+        .any(|window| window == needle_tokens)
+}
+
+fn compact(name: &str) -> String {
+    name.chars().filter(|ch| ch.is_alphanumeric()).collect()
 }
 
 /// Reads every source once. A source that fails degrades to a warning.
 pub fn collect(vars: &BTreeMap<String, String>) -> Inventory {
     let mut warnings = Vec::new();
     let mut records = crate::ports::registry::installed_apps(vars, &mut warnings);
+    records.extend(crate::ports::registry::store_apps(&mut warnings));
+    records.extend(crate::ports::packages::installed_apps(vars, &mut warnings));
     records.extend(shortcut_apps(vars, &mut warnings));
     records.extend(crate::ports::processes::running_apps(vars, &mut warnings));
     let mut inventory = Inventory::build(records);
@@ -191,7 +214,22 @@ fn find_evidence_target(apps: &[InstalledApp], record: &AppRecord) -> Option<usi
     if let Some(index) = find_by_install_path(apps, record) {
         return Some(index);
     }
+    // Package sources use their own names (`googlechrome`, `DockerDesktop`):
+    // merge them when the compact or whole-word name matches a catalog app.
+    if matches!(record.source, AppSource::Package | AppSource::Store) {
+        if let Some(index) = find_by_fuzzy_name(apps, &record.name) {
+            return Some(index);
+        }
+    }
     find_by_name(apps, &record.name)
+}
+
+fn find_by_fuzzy_name(apps: &[InstalledApp], name: &str) -> Option<usize> {
+    let normalized = normalize_name(name);
+    if normalized.is_empty() {
+        return None;
+    }
+    apps.iter().position(|app| name_matches(app, &normalized))
 }
 
 /// Exact executable name first: several apps can share an install root
@@ -513,6 +551,74 @@ mod tests {
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         )]);
         assert!(inventory.is_installed("chrome"));
+    }
+
+    #[test]
+    fn short_vendor_names_match_whole_tokens() {
+        let inventory = Inventory::build(vec![
+            registry(
+                "AMD Software",
+                r"C:\Program Files\AMD",
+                r"C:\Program Files\AMD\amd.exe",
+            ),
+            registry(
+                "HP Support Assistant",
+                r"C:\Program Files\HP",
+                r"C:\Program Files\HP\hpsa.exe",
+            ),
+        ]);
+
+        assert!(inventory.is_installed("AMD"));
+        assert!(inventory.is_installed("HP"));
+        assert!(!inventory.is_installed("MP"));
+    }
+
+    #[test]
+    fn concatenated_names_match_spaced_names() {
+        let inventory = Inventory::build(vec![registry(
+            "Docker Desktop",
+            r"C:\Program Files\Docker",
+            r"C:\Program Files\Docker\Docker Desktop.exe",
+        )]);
+
+        assert!(inventory.is_installed("DockerDesktop"));
+        assert!(inventory.is_installed("docker desktop"));
+    }
+
+    #[test]
+    fn package_name_merges_with_a_registry_app() {
+        let inventory = Inventory::build(vec![
+            registry(
+                "Google Chrome",
+                r"C:\Program Files\Google\Chrome\Application",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ),
+            AppRecord {
+                name: "googlechrome".into(),
+                version: None,
+                install_location: Some(PathBuf::from(
+                    r"C:\ProgramData\chocolatey\lib\googlechrome",
+                )),
+                executable: None,
+                source: AppSource::Package,
+            },
+        ]);
+
+        assert_eq!(inventory.apps.len(), 1, "{:?}", inventory.apps);
+        assert!(inventory.apps[0].sources.contains(&AppSource::Package));
+    }
+
+    #[test]
+    fn store_names_match_short_vendor_names() {
+        let inventory = Inventory::build(vec![AppRecord {
+            name: "Samsung Electronics Quick Share".into(),
+            version: None,
+            install_location: None,
+            executable: None,
+            source: AppSource::Store,
+        }]);
+
+        assert!(inventory.is_installed("Samsung"));
     }
 
     #[test]

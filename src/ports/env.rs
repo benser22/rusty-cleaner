@@ -21,6 +21,8 @@ pub fn system_vars() -> BTreeMap<String, String> {
         "PUBLIC",
         "SYSTEMROOT",
         "SYSTEMDRIVE",
+        "SCOOP",
+        "ChocolateyInstall",
     ] {
         if let Ok(value) = std::env::var(key) {
             vars.insert(key.to_string(), value);
