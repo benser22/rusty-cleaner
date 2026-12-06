@@ -5,3 +5,4 @@ pub mod packages;
 pub mod processes;
 pub mod registry;
 pub mod trash;
+pub mod winrm;

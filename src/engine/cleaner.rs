@@ -95,7 +95,7 @@ pub fn move_to_trash_with_progress(
             Err(e) => errors.push(MoveResult {
                 path: finding.path.clone(),
                 status: "error".into(),
-                error: Some(e.to_string()),
+                error: Some(lock_note(&finding.path, e.to_string())),
             }),
         }
         processed += 1;
@@ -103,6 +103,15 @@ pub fn move_to_trash_with_progress(
     }
 
     (moved_paths, moved_bytes, errors)
+}
+
+/// Appends the locking process to a failed move, when the Restart
+/// Manager can name it: "archivo en uso por X".
+fn lock_note(path: &str, error: String) -> String {
+    match crate::ports::winrm::lock_owner(Path::new(path)) {
+        Some(owner) => format!("{error} (archivo en uso por {owner})"),
+        None => error,
+    }
 }
 
 #[cfg(test)]
