@@ -10,10 +10,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::domain::assessment::{Reason, Recommendation, Signal};
 use crate::domain::finding::{Finding, Kind};
 use crate::domain::rule::{self, Category, Rule, Special};
-use crate::engine::safety;
-use crate::engine::score;
+use crate::engine::{protect, safety, score};
 
 const MAX_DEPTH: u32 = 24;
 
@@ -116,10 +116,94 @@ fn blacklist_hit(path: &str) -> bool {
     })
 }
 
-/// Removes findings whose normalized path was already reported.
+/// Removes findings whose normalized path was already reported, then
+/// resolves nested overlaps. The first finding of a path wins, so callers
+/// put the more authoritative source first (catalog before discovery).
 pub fn dedupe_findings(findings: &mut Vec<Finding>) {
     let mut seen = BTreeSet::new();
     findings.retain(|finding| seen.insert(safety::normalize_path(Path::new(&finding.path))));
+    resolve_overlaps(findings);
+}
+
+/// Resolves findings nested inside other findings, so the same bytes are
+/// never counted or cleaned twice:
+/// - a hard-protected child protects its ancestors, because cleaning an
+///   ancestor would delete the child;
+/// - a cleanable parent covers its cleanable children, which are dropped;
+/// - a soft `Keep` (low score, no hard veto) adds nothing when it is nested
+///   inside another finding, so it is dropped;
+/// - everything else is kept: a protected parent leaves its cleanable
+///   children independent and a hard child keeps its own entry.
+fn resolve_overlaps(findings: &mut Vec<Finding>) {
+    let protected: Vec<String> = findings
+        .iter()
+        .filter(|finding| is_hard_protected(finding))
+        .map(|finding| finding.path.clone())
+        .collect();
+    for finding in findings.iter_mut() {
+        if is_hard_protected(finding) {
+            continue;
+        }
+        let Some(child) = protected
+            .iter()
+            .find(|path| is_inside(path, &finding.path))
+            .cloned()
+        else {
+            continue;
+        };
+        if let Some(assessment) = finding.assessment.as_mut() {
+            assessment.recommendation = Recommendation::Keep;
+            assessment.reasons.push(Reason {
+                code: Signal::UserContent,
+                detail: format!("Contiene una ruta protegida: {child}."),
+                weight: 0,
+            });
+        }
+    }
+
+    let cleanable_parents: Vec<String> = findings
+        .iter()
+        .filter(|finding| finding.recommendation() != Recommendation::Keep)
+        .map(|finding| finding.path.clone())
+        .collect();
+    let all_paths: Vec<String> = findings
+        .iter()
+        .map(|finding| finding.path.clone())
+        .collect();
+    findings.retain(|finding| {
+        let soft_keep =
+            finding.recommendation() == Recommendation::Keep && !is_hard_protected(finding);
+        if soft_keep
+            && all_paths
+                .iter()
+                .any(|parent| is_inside(&finding.path, parent))
+        {
+            return false;
+        }
+        finding.recommendation() == Recommendation::Keep
+            || !cleanable_parents
+                .iter()
+                .any(|parent| is_inside(&finding.path, parent))
+    });
+}
+
+/// True when a finding is `Keep` for a hard reason (a forbidden path or a
+/// veto signal), not only because its score fell below the threshold.
+fn is_hard_protected(finding: &Finding) -> bool {
+    finding.recommendation() == Recommendation::Keep
+        && (protect::is_forbidden(&finding.path).is_some()
+            || finding.assessment.as_ref().is_some_and(|assessment| {
+                assessment
+                    .reasons
+                    .iter()
+                    .any(|reason| score::is_veto(reason.code))
+            }))
+}
+
+/// True when `inner` is strictly inside `outer` (never equal to it).
+fn is_inside(inner: &str, outer: &str) -> bool {
+    safety::normalize_path(Path::new(inner)) != safety::normalize_path(Path::new(outer))
+        && safety::is_excluded(inner, &[outer.to_string()])
 }
 
 /// Expands `*` segments against the real filesystem. Patterns
@@ -695,6 +779,125 @@ mod tests {
         let context = context(&vars, SystemTime::now() + Duration::from_secs(400 * 86400));
         let mut warnings = Vec::new();
         assert!(collect_rule(&context, &rule, &mut warnings).is_empty());
+    }
+
+    /// Builds a finding with a given recommendation for the overlap tests.
+    fn overlap_finding(path: &str, recommendation: Recommendation) -> Finding {
+        use crate::domain::assessment::{Assessment, Confidence, Value};
+
+        Finding {
+            rule_id: "test".into(),
+            app: "app".into(),
+            category: Some(Category::AppCache),
+            path: path.into(),
+            kind: Kind::Directory,
+            size_bytes: 1,
+            review: false,
+            modified: None,
+            assessment: Some(Assessment {
+                recommendation,
+                confidence: Confidence::High,
+                value: Value::Unknown,
+                score: None,
+                reasons: Vec::new(),
+                what_if: String::new(),
+                regenerate: None,
+                native_command: None,
+                requires_admin: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn same_path_keeps_the_first_finding() {
+        let mut deep = overlap_finding(r"C:\u\app", Recommendation::Review);
+        deep.rule_id = "deep".into();
+        let mut generic = overlap_finding(r"C:\u\APP", Recommendation::Review);
+        generic.rule_id = "discovery-orphans".into();
+        let mut findings = vec![deep, generic];
+
+        dedupe_findings(&mut findings);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "deep");
+    }
+
+    #[test]
+    fn cleanable_parent_covers_its_children() {
+        let mut findings = vec![
+            overlap_finding(r"C:\u\app", Recommendation::Review),
+            overlap_finding(r"C:\u\app\Cache", Recommendation::Safe),
+        ];
+
+        dedupe_findings(&mut findings);
+
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].path, r"C:\u\app");
+    }
+
+    #[test]
+    fn protected_child_protects_its_parent() {
+        let mut findings = vec![
+            overlap_finding(r"C:\u\Docker", Recommendation::Review),
+            overlap_finding(r"C:\u\Docker\wsl\disk\data.vhdx", Recommendation::Keep),
+        ];
+
+        dedupe_findings(&mut findings);
+
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings
+            .iter()
+            .all(|finding| finding.recommendation() == Recommendation::Keep));
+        let parent = findings
+            .iter()
+            .find(|finding| finding.path == r"C:\u\Docker")
+            .unwrap();
+        let reasons = &parent.assessment.as_ref().unwrap().reasons;
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.code == Signal::UserContent));
+    }
+
+    #[test]
+    fn protected_parent_keeps_its_cleanable_children() {
+        let mut findings = vec![
+            overlap_finding(r"C:\u\app", Recommendation::Keep),
+            overlap_finding(r"C:\u\app\Cache", Recommendation::Safe),
+        ];
+
+        dedupe_findings(&mut findings);
+
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings
+            .iter()
+            .any(|finding| finding.recommendation() == Recommendation::Safe));
+    }
+
+    #[test]
+    fn soft_keep_child_is_dropped_under_its_parent() {
+        // A cache that only scored below the threshold is not a hard
+        // protection: the parent already reports the same bytes.
+        let mut findings = vec![
+            overlap_finding(r"C:\u\app", Recommendation::Review),
+            overlap_finding(r"C:\u\app\Cache", Recommendation::Keep),
+        ];
+
+        dedupe_findings(&mut findings);
+
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].path, r"C:\u\app");
+    }
+
+    #[test]
+    fn sibling_with_the_same_prefix_is_not_nested() {
+        let mut findings = vec![
+            overlap_finding(r"C:\u\app", Recommendation::Review),
+            overlap_finding(r"C:\u\app2\Cache", Recommendation::Safe),
+        ];
+
+        dedupe_findings(&mut findings);
+
+        assert_eq!(findings.len(), 2, "{findings:?}");
     }
 
     #[cfg(windows)]

@@ -244,16 +244,7 @@ pub fn assess_orphan(finding: &Finding, confidence: Confidence, witnesses: u8) -
 /// signals of their own evidence.
 pub fn assess_generic(finding: &Finding, signals: &[Signal]) -> Assessment {
     let forbidden = protect::is_forbidden(&finding.path);
-    let veto = forbidden.is_some()
-        || signals.iter().any(|signal| {
-            matches!(
-                signal,
-                Signal::UserContent
-                    | Signal::Credentials
-                    | Signal::ProjectOrSave
-                    | Signal::VirtualDisk
-            )
-        });
+    let veto = forbidden.is_some() || signals.iter().any(|signal| is_veto(*signal));
     let score: i16 = signals.iter().map(|signal| weight(*signal)).sum();
     let recommendation = generic_recommendation(score, veto);
 
@@ -301,6 +292,14 @@ pub fn generic_recommendation(score: i16, veto: bool) -> Recommendation {
     } else {
         Recommendation::Review
     }
+}
+
+/// True for the signals that force `Keep` regardless of the score.
+pub fn is_veto(signal: Signal) -> bool {
+    matches!(
+        signal,
+        Signal::UserContent | Signal::Credentials | Signal::ProjectOrSave | Signal::VirtualDisk
+    )
 }
 
 /// Weight of each signal. Caps and vetoes use weight 0: they change the
