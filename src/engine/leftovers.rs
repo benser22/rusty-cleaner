@@ -51,6 +51,16 @@ pub fn scan(
                 .into_iter()
                 .filter(|finding| !safety::is_excluded(&finding.path, options.excluded)),
         );
+        findings.extend(
+            discovery::shortcuts::scan(ctx, options.excluded, warnings)
+                .into_iter()
+                .filter(|finding| !safety::is_excluded(&finding.path, options.excluded)),
+        );
+        findings.extend(
+            discovery::versions::scan(ctx, warnings)
+                .into_iter()
+                .filter(|finding| !safety::is_excluded(&finding.path, options.excluded)),
+        );
     }
     findings
 }

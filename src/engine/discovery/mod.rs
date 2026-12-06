@@ -7,3 +7,5 @@ pub mod installers;
 pub mod logs;
 pub mod orphans;
 pub mod projects;
+pub mod shortcuts;
+pub mod versions;
