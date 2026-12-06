@@ -88,6 +88,16 @@ impl Inventory {
         self.locate(needle).is_some()
     }
 
+    /// True on an exact or compact-equal name only. Used for weak hints
+    /// like a child folder name, where a loose match would hide leftovers.
+    pub fn is_installed_exact(&self, needle: &str) -> bool {
+        let normalized = normalize_name(needle);
+        !normalized.is_empty()
+            && self.apps.iter().any(|app| {
+                app.normalized == normalized || compact(&app.normalized) == compact(&normalized)
+            })
+    }
+
     /// True if the app matching this name (or path) has a running process.
     pub fn is_running(&self, needle: &str) -> bool {
         self.locate(needle)
@@ -110,8 +120,30 @@ impl Inventory {
         }
         self.apps
             .iter()
-            .position(|app| name_matches(app, &normalized))
+            .position(|app| folder_matches_name(app, &normalized))
     }
+}
+
+/// Loose match used by discovery to keep a data folder that belongs to an
+/// installed app. It adds the compact-prefix rule on top of `name_matches`,
+/// so `AMDSoftwareInstaller` belongs to `AMD Software`.
+fn folder_matches_name(app: &InstalledApp, normalized: &str) -> bool {
+    name_matches(app, normalized) || compact_prefix(&app.normalized, normalized)
+}
+
+/// Whole compact name as the prefix of the other: `amdsoftware` starts
+/// `amdsoftwareinstaller`. Short tokens like `hp` never qualify.
+fn compact_prefix(a: &str, b: &str) -> bool {
+    let (short, long) = {
+        let a = compact(a);
+        let b = compact(b);
+        if a.len() <= b.len() {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    };
+    short.len() >= 4 && long.starts_with(&short)
 }
 
 /// True when a normalized name identifies the app: the same name, the same
@@ -336,11 +368,46 @@ fn app_matches_path(app: &InstalledApp, path: &Path) -> bool {
     {
         return true;
     }
-    app.executables.iter().any(|executable| {
+    if app.executables.iter().any(|executable| {
         safety::normalize_path(executable) == safety::normalize_path(path)
             || executable
                 .parent()
                 .is_some_and(|root| under_or_equal(path, root))
+    }) {
+        return true;
+    }
+    folder_matches_executable(app, path)
+}
+
+/// A data folder named after the app executable (`Claude-Data/` next to
+/// `claude.exe`) belongs to the app even when it lives outside its install
+/// root. Only distinctive first tokens count, never short ones.
+fn folder_matches_executable(app: &InstalledApp, path: &Path) -> bool {
+    let Some(folder) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let folder = normalize_name(folder);
+    if folder.is_empty() {
+        return false;
+    }
+    let folder_tokens: Vec<&str> = folder.split(' ').collect();
+    let folder_first = folder_tokens.first().copied().unwrap_or("");
+    if folder_first.len() < 4 {
+        return false;
+    }
+    let folder_compact = compact(&folder);
+    app.executables.iter().any(|executable| {
+        let Some(stem) = executable.file_stem().and_then(|stem| stem.to_str()) else {
+            return false;
+        };
+        let stem = normalize_name(stem);
+        if stem.is_empty() {
+            return false;
+        }
+        if compact(&stem) == folder_compact {
+            return true;
+        }
+        stem.split(' ').next() == Some(folder_first)
     })
 }
 
@@ -583,6 +650,30 @@ mod tests {
 
         assert!(inventory.is_installed("DockerDesktop"));
         assert!(inventory.is_installed("docker desktop"));
+    }
+
+    #[test]
+    fn compact_prefix_matches_an_installer_folder() {
+        let inventory = Inventory::build(vec![registry(
+            "AMD Software",
+            r"C:\Program Files\AMD",
+            r"C:\Program Files\AMD\amd.exe",
+        )]);
+
+        assert!(inventory.is_installed("AMDSoftwareInstaller"));
+        assert!(!inventory.is_installed("AM"));
+    }
+
+    #[test]
+    fn data_folder_named_after_the_executable_belongs_to_the_app() {
+        let inventory = Inventory::build(vec![registry(
+            "Claude",
+            r"C:\Program Files\WindowsApps\Claude",
+            r"C:\Program Files\WindowsApps\Claude\claude.exe",
+        )]);
+
+        assert!(inventory.is_installed(r"C:\Users\Benja\AppData\Local\Claude-Data"));
+        assert!(inventory.is_installed(r"C:\Users\Benja\AppData\Local\Claude-3p"));
     }
 
     #[test]
