@@ -210,7 +210,7 @@ pub fn scan(
                 warnings.push(format!("{}: {}", app_dir.display(), e));
                 continue;
             }
-            if catalog_covers(&app_dir, catalog) {
+            if catalog_covers(&app_dir, catalog) || is_windows_backup(&app_dir) {
                 continue;
             }
             if let Some(finding) = report(ctx, inventory, &app_dir, warnings) {
@@ -268,13 +268,25 @@ fn catalog_covers(candidate: &Path, catalog: &[String]) -> bool {
         .any(|path| safety::is_excluded(path, std::slice::from_ref(&candidate)))
 }
 
+/// Windows keeps its setup compatibility backup here. It is not app data.
+fn is_windows_backup(app_dir: &Path) -> bool {
+    app_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Backup"))
+        && app_dir.join("lastCompatBackupTime.txt").is_file()
+}
+
 /// Collects the witnesses of the absence for one candidate folder.
 /// The folder name is matched against the inventory exactly as the
 /// registry would name the app.
 fn witnesses(app_dir: &Path, inventory: &Inventory, name: &str) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let app_text = app_dir.display().to_string();
-    if !inventory.is_installed(name) && !inventory.is_installed(&app_text) {
+    let installed = inventory.is_installed(name)
+        || inventory.is_installed(&app_text)
+        || has_installed_child(app_dir, inventory);
+    if !installed {
         out.push((
             "app_absent",
             format!("{name}: sin entrada de desinstalación"),
@@ -284,6 +296,20 @@ fn witnesses(app_dir: &Path, inventory: &Inventory, name: &str) -> Vec<(&'static
         out.push(("not_running", format!("{name}: sin proceso en ejecución")));
     }
     out
+}
+
+/// A vendor wrapper folder belongs to the app inside: `aha_doctor/Trae`
+/// while `TRAE (User)` is installed. First-level names only.
+fn has_installed_child(app_dir: &Path, inventory: &Inventory) -> bool {
+    let Ok(entries) = fs::read_dir(app_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|child| inventory.is_installed_exact(child))
+    })
 }
 
 /// Builds the finding when the evidence reaches the threshold.
@@ -651,6 +677,29 @@ mod tests {
         ] {
             fx.file(&fx.app("LOCALAPPDATA", &format!("{name}/data.bin")), b"x");
         }
+
+        let findings = fx.scan(vec![]);
+
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn wrapper_folder_with_an_installed_child_is_skipped() {
+        let fx = Fixture::new();
+        fx.file(&fx.app("LOCALAPPDATA", "aha_doctor/Trae/data.bin"), b"x");
+
+        let findings = fx.scan(vec![installed_app("TRAE (User)")]);
+
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn windows_compat_backup_is_skipped() {
+        let fx = Fixture::new();
+        fx.file(
+            &fx.app("LOCALAPPDATA", "Backup/lastCompatBackupTime.txt"),
+            b"x",
+        );
 
         let findings = fx.scan(vec![]);
 
