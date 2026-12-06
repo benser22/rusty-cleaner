@@ -10,6 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::domain::app::normalize_name;
 use crate::domain::assessment::{Assessment, Reason, Recommendation, Signal, Value};
 use crate::domain::finding::Finding;
 use crate::domain::rule::{self, Category};
@@ -77,6 +78,25 @@ fn is_shared_root(name: &str) -> bool {
         || lower.starts_with("regid.")
 }
 
+/// Vendor roots that stay visible but never cleanable: one folder holds the
+/// data of several products, so cleaning it would delete too much.
+const VENDOR_ROOTS: &[&str] = &[
+    "amd",
+    "apple",
+    "electronic arts",
+    "hp",
+    "iobit",
+    "origin",
+    "reincubate",
+    "samsung",
+    "vs revo group",
+    "windows app certification kit",
+];
+
+fn is_vendor_root(name: &str) -> bool {
+    VENDOR_ROOTS.contains(&normalize_name(name).as_str())
+}
+
 /// Independent witnesses required to report a leftover.
 const MIN_WITNESSES: usize = 2;
 
@@ -104,6 +124,7 @@ const CREDENTIAL_NAMES: &[&str] = &["credentials", "cookies", "auth", "token", "
 pub fn scan(
     ctx: &scanner::ScanContext<'_>,
     inventory: &Inventory,
+    catalog: &[String],
     warnings: &mut Vec<String>,
 ) -> Vec<Finding> {
     let roots = safety::allowed_roots(ctx.vars);
@@ -114,6 +135,9 @@ pub fn scan(
         for app_dir in app_dirs(&root, *pattern == PROFILE_PATTERN, warnings) {
             if let Err(e) = safety::validate_location(&app_dir, &roots, &forbidden) {
                 warnings.push(format!("{}: {}", app_dir.display(), e));
+                continue;
+            }
+            if catalog_covers(&app_dir, catalog) {
                 continue;
             }
             if let Some(finding) = report(ctx, inventory, &app_dir, warnings) {
@@ -162,6 +186,15 @@ fn app_dirs(root: &Path, dot_only: bool, warnings: &mut Vec<String>) -> Vec<Path
     dirs
 }
 
+/// True when a catalog location is the candidate or lives inside it: the
+/// catalog already knows that tree, so the generic walk leaves it alone.
+fn catalog_covers(candidate: &Path, catalog: &[String]) -> bool {
+    let candidate = candidate.display().to_string();
+    catalog
+        .iter()
+        .any(|path| safety::is_excluded(path, std::slice::from_ref(&candidate)))
+}
+
 /// Collects the witnesses of the absence for one candidate folder.
 /// The folder name is matched against the inventory exactly as the
 /// registry would name the app.
@@ -195,6 +228,7 @@ fn report(
     if witnesses.len() < MIN_WITNESSES {
         return None;
     }
+    let vendor_root = is_vendor_root(&name);
 
     let (kind, size_bytes, modified) = scanner::measure(app_dir, warnings)?;
     let mut signals = vec![Signal::AppAbsent, Signal::OrphanEvidence];
@@ -219,7 +253,7 @@ fn report(
         modified,
         assessment: None,
     };
-    finding.assessment = Some(assess(&finding, &signals, &witnesses));
+    finding.assessment = Some(assess(&finding, &signals, &witnesses, vendor_root));
     Some(finding)
 }
 
@@ -230,6 +264,7 @@ fn assess(
     finding: &Finding,
     signals: &[Signal],
     witnesses: &[(&'static str, String)],
+    vendor_root: bool,
 ) -> Assessment {
     let mut assessment = score::assess_generic(finding, signals);
     let user_data = contains_user_data(&PathBuf::from(&finding.path));
@@ -237,6 +272,16 @@ fn assess(
 
     // The generic walk has no verified anchors: cap at `Review`.
     assessment.recommendation = Recommendation::Review.max(assessment.recommendation);
+
+    if vendor_root {
+        assessment.recommendation = Recommendation::Keep;
+        assessment.what_if = "Datos de un fabricante con varios productos. Consérvalos y limpia cada app por separado.".into();
+        assessment.reasons.push(Reason {
+            code: Signal::SharedRoot,
+            detail: "Raíz de fabricante con varios productos: no es una sola app.".into(),
+            weight: 0,
+        });
+    }
     let score_value = witnesses_score(witnesses.len())
         + if signals.contains(&Signal::Stale) {
             STALE_SCORE
@@ -334,13 +379,17 @@ mod tests {
         }
 
         fn scan(&self, records: Vec<AppRecord>) -> Vec<Finding> {
+            self.scan_with_catalog(records, &[])
+        }
+
+        fn scan_with_catalog(&self, records: Vec<AppRecord>, catalog: &[String]) -> Vec<Finding> {
             let context = scanner::ScanContext {
                 vars: &self.vars,
                 // Mid window: fresh enough to avoid the stale signal.
                 now: SystemTime::now() + Duration::from_secs(90 * 24 * 60 * 60),
             };
             let inventory = Inventory::build(records);
-            scan(&context, &inventory, &mut Vec::new())
+            scan(&context, &inventory, catalog, &mut Vec::new())
         }
     }
 
@@ -412,6 +461,30 @@ mod tests {
     }
 
     #[test]
+    fn vendor_root_is_keep_with_a_reason() {
+        let fx = Fixture::new();
+        fx.file(&fx.app("PROGRAMDATA", "Samsung/data.bin"), b"x");
+
+        let findings = fx.scan(vec![]);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let assessment = findings[0].assessment.as_ref().unwrap();
+        assert_eq!(assessment.recommendation, Recommendation::Keep);
+        assert!(assessment
+            .reasons
+            .iter()
+            .any(|reason| reason.code == Signal::SharedRoot));
+    }
+
+    #[test]
+    fn installed_vendor_app_hides_its_root() {
+        let fx = Fixture::new();
+        fx.file(&fx.app("PROGRAMDATA", "Samsung/data.bin"), b"x");
+
+        let findings = fx.scan(vec![installed_app("Samsung Magician")]);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
     fn credential_files_are_keep() {
         let fx = Fixture::new();
         fx.file(&fx.app("APPDATA", "leftoverapp/credentials"), b"x");
@@ -472,6 +545,29 @@ mod tests {
     }
 
     #[test]
+    fn catalog_covered_folder_is_skipped() {
+        let fx = Fixture::new();
+        let dir = fx.app("LOCALAPPDATA", "Yarn");
+        fx.file(&dir.join("Cache/data.bin"), b"x");
+        let catalog = vec![fx.app("LOCALAPPDATA", "Yarn/Cache").display().to_string()];
+
+        let findings = fx.scan_with_catalog(vec![], &catalog);
+
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn catalog_sibling_does_not_hide_the_candidate() {
+        let fx = Fixture::new();
+        fx.file(&fx.app("LOCALAPPDATA", "npm-cache-extra/data.bin"), b"x");
+        let catalog = vec![fx.app("LOCALAPPDATA", "npm-cache").display().to_string()];
+
+        let findings = fx.scan_with_catalog(vec![], &catalog);
+
+        assert_eq!(findings.len(), 1, "{findings:?}");
+    }
+
+    #[test]
     fn stale_folder_gains_the_stale_signal() {
         let fx = Fixture::new();
         fx.file(&fx.app("APPDATA", "leftoverapp/data.bin"), b"x");
@@ -480,7 +576,7 @@ mod tests {
             now: SystemTime::now() + Duration::from_secs(400 * 24 * 60 * 60),
         };
         let inventory = Inventory::build(vec![]);
-        let findings = scan(&context, &inventory, &mut Vec::new());
+        let findings = scan(&context, &inventory, &[], &mut Vec::new());
 
         let assessment = findings[0].assessment.as_ref().unwrap();
         assert!(assessment
