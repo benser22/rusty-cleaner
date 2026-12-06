@@ -45,7 +45,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 });
             });
             ui.add_space(8.0);
-            ui.label("Licencia: MIT. Hecho en Rust con estilo retro.");
+            ui.label("Licencia: MIT.");
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button98(ui, "Cerrar", egui::vec2(0.0, 24.0), true) {

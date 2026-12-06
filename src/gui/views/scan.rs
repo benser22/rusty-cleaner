@@ -28,7 +28,9 @@ pub fn toolbar(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.add_enabled_ui(!app.busy, |ui| {
                 ui.horizontal(|ui| {
-                    if widgets::button98(ui, "Escanear", egui::vec2(90.0, 24.0), true) {
+                    // Without categories there is nothing to scan.
+                    let has_categories = !app.categories.is_empty();
+                    if widgets::button98(ui, "Escanear", egui::vec2(90.0, 24.0), has_categories) {
                         app.start_scan(ctx);
                     }
                     ui.separator();
