@@ -281,8 +281,12 @@ impl App {
                     &shallow,
                     &mut warnings,
                 ));
-                // Generic discovery: only with the app caches
-                // category selected.
+                // Generic discovery: caches and logs with the app
+                // caches category, stale project artifacts with the
+                // dev caches category.
+                if shallow.contains(&Category::DevCache) {
+                    findings.extend(discovery::projects::scan(&context, &mut warnings));
+                }
                 if shallow.contains(&Category::AppCache) {
                     if let Some(inventory) = inventory.as_ref() {
                         findings.extend(discovery::caches::scan(
@@ -291,6 +295,11 @@ impl App {
                             &mut warnings,
                         ));
                         findings.extend(discovery::logs::scan(&context, inventory, &mut warnings));
+                        findings.extend(discovery::installers::scan(
+                            &context,
+                            inventory,
+                            &mut warnings,
+                        ));
                     }
                 }
             }

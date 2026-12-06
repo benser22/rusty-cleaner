@@ -3,5 +3,7 @@
 //! assessment never reaches `Safe`.
 
 pub mod caches;
+pub mod installers;
 pub mod logs;
 pub mod orphans;
+pub mod projects;

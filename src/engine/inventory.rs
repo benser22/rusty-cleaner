@@ -104,6 +104,27 @@ impl Inventory {
             .is_some_and(|index| self.apps[index].running)
     }
 
+    /// True when an installed app name appears inside an installer file
+    /// stem: `firefox installer` belongs to `Mozilla Firefox`. Any app
+    /// word of four letters or more that appears in the stem counts;
+    /// short words would match too many installers.
+    pub fn matches_installer(&self, stem: &str) -> bool {
+        let normalized = normalize_name(stem);
+        if normalized.is_empty() {
+            return false;
+        }
+        let compact_stem = compact(&normalized);
+        let stem_tokens: Vec<&str> = normalized.split(' ').collect();
+        self.apps.iter().any(|app| {
+            if app.normalized.len() >= 4 && compact_stem.contains(&compact(&app.normalized)) {
+                return true;
+            }
+            app.normalized
+                .split(' ')
+                .any(|token| token.len() >= 4 && stem_tokens.contains(&token))
+        })
+    }
+
     /// Index of the app matching a name or a path, if any.
     fn locate(&self, needle: &str) -> Option<usize> {
         let trimmed = needle.trim();

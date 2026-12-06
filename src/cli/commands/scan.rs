@@ -93,11 +93,20 @@ pub fn run(options: Options) {
             &shallow,
             &mut warnings,
         ));
-        // Generic discovery complements the catalog rules: it only
-        // runs when the app caches category is selected.
+        // Generic discovery complements the catalog rules: caches and
+        // logs only run when the app caches category is selected;
+        // stale project artifacts with the dev caches category.
+        if shallow.contains(&Category::DevCache) {
+            findings.extend(discovery::projects::scan(&context, &mut warnings));
+        }
         if let Some(inventory) = inventory.as_ref() {
             findings.extend(discovery::caches::scan(&context, inventory, &mut warnings));
             findings.extend(discovery::logs::scan(&context, inventory, &mut warnings));
+            findings.extend(discovery::installers::scan(
+                &context,
+                inventory,
+                &mut warnings,
+            ));
         }
         findings.retain(|finding| {
             if safety::is_excluded(&finding.path, &excluded) {
