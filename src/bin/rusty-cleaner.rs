@@ -42,6 +42,12 @@ fn main() {
         Some(Command::Clean { from, log }) => {
             std::process::exit(commands::clean::run(&from, log));
         }
+        Some(Command::Disable { from }) => {
+            std::process::exit(commands::disable::run(&from));
+        }
+        Some(Command::Restore) => {
+            std::process::exit(commands::disable::run_restore());
+        }
         Some(Command::Scan {
             app,
             category,

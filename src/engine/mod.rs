@@ -3,6 +3,7 @@
 
 pub mod cleaner;
 pub mod deep;
+pub mod disable;
 pub mod discovery;
 pub mod inventory;
 pub mod leftovers;

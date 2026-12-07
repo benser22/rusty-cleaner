@@ -90,6 +90,14 @@ pub enum Command {
         #[arg(long)]
         log: Option<PathBuf>,
     },
+    /// Reversibly disables system entries of a report (backup included)
+    Disable {
+        /// JSON report produced by scan
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Restores the last batch of disabled system entries
+    Restore,
     /// Read-only inventory of installed applications
     Apps {
         #[arg(long, value_enum, default_value_t = AppsFormat::Table)]
