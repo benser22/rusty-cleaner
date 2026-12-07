@@ -513,6 +513,7 @@ fn recommended_note(app: &App) -> Option<String> {
 }
 
 fn actions_row(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
     ui.add_enabled_ui(!app.busy, |ui| {
         ui.horizontal(|ui| {
             let n = app.selected_indices().len();
@@ -531,6 +532,9 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
             }
             if widgets::button98(ui, "Desmarcar todo", egui::vec2(0.0, 24.0), true) {
                 app.checked = vec![false; app.findings.len()];
+            }
+            if widgets::button98(ui, "Restaurar última limpieza", egui::vec2(0.0, 24.0), true) {
+                app.start_restore_clean(&ctx);
             }
         });
     });

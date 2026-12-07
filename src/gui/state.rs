@@ -9,10 +9,12 @@ use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
 use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
-use crate::engine::{cleaner, disable, discovery, inventory, leftovers, safety, scanner};
+use crate::engine::{
+    cleaner, disable, discovery, inventory, leftovers, restore_clean, safety, scanner,
+};
 use crate::gui::animation::SnakeScene;
 use crate::ports::{env, trash::SystemTrash};
-use crate::storage::{system_actions, whitelist};
+use crate::storage::{clean_manifest, system_actions, whitelist};
 use crate::util;
 
 /// True when an OS error looks like missing elevation.
@@ -47,6 +49,11 @@ pub enum Msg {
     },
     /// The last disable batch restored, best effort.
     RestoreDone {
+        restored: Vec<String>,
+        errors: Vec<String>,
+    },
+    /// The last cleaning batch moved back from the Recycle Bin.
+    RestoreCleanDone {
         restored: Vec<String>,
         errors: Vec<String>,
     },
@@ -418,12 +425,9 @@ impl App {
                 Ok(path) => {
                     let (done, failed) =
                         disable::disable_all(std::slice::from_ref(&finding), &path);
-                    let needs_admin = failed.iter().any(|outcome| {
-                        outcome
-                            .error
-                            .as_deref()
-                            .is_some_and(is_access_denied)
-                    });
+                    let needs_admin = failed
+                        .iter()
+                        .any(|outcome| outcome.error.as_deref().is_some_and(is_access_denied));
                     (
                         done.into_iter().map(|outcome| outcome.target).collect(),
                         failed
@@ -449,6 +453,45 @@ impl App {
                 errors,
                 needs_admin,
             });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// Restores the last cleaning batch from the Recycle Bin, in a
+    /// worker thread.
+    pub fn start_restore_clean(&mut self, ctx: &egui::Context) {
+        self.busy = true;
+        self.status = "Restaurando la última limpieza…".into();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (restored, errors) = match clean_manifest::default_path() {
+                Ok(path) => match restore_clean::restore_last(&path) {
+                    Ok(outcomes) => {
+                        let restored: Vec<String> = outcomes
+                            .iter()
+                            .filter(|outcome| outcome.error.is_none())
+                            .map(|outcome| outcome.target.clone())
+                            .collect();
+                        let errors: Vec<String> = outcomes
+                            .into_iter()
+                            .filter_map(|outcome| {
+                                outcome
+                                    .error
+                                    .map(|error| format!("{}: {error}", outcome.target))
+                            })
+                            .collect();
+                        (restored, errors)
+                    }
+                    Err(error) => (Vec::new(), vec![error]),
+                },
+                Err(error) => (
+                    Vec::new(),
+                    vec![format!("no se pudo resolver el manifiesto: {error}")],
+                ),
+            };
+            let _ = tx.send(Msg::RestoreCleanDone { restored, errors });
             ctx.request_repaint();
         });
         self.receiver = Some(rx);
@@ -504,6 +547,7 @@ impl App {
         self.status = format!("Moviendo {} elemento(s) a la Papelera…", items.len());
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
+        let from_report = "sesión de la GUI".to_string();
         std::thread::spawn(move || {
             let outcome = (|| -> Result<_, String> {
                 let roots = env::profile_roots(&env::system_vars()).map_err(|e| e.to_string())?;
@@ -524,6 +568,9 @@ impl App {
                     cleaner::move_to_trash_with_progress(&valid, &SystemTrash, |done| {
                         let _ = progress_tx.send(Msg::Progress { done, total });
                     });
+                if !moved_paths.is_empty() {
+                    restore_clean::record(&from_report, &moved_paths);
+                }
                 Ok((moved_paths, bytes, errors, move_errors))
             })();
 
@@ -589,7 +636,8 @@ impl App {
                     | Msg::Clean { .. }
                     | Msg::Apps { .. }
                     | Msg::DisableDone { .. }
-                    | Msg::RestoreDone { .. }),
+                    | Msg::RestoreDone { .. }
+                    | Msg::RestoreCleanDone { .. }),
                 ) => {
                     terminal = Some(msg);
                     break;
@@ -683,6 +731,24 @@ impl App {
                         "Deshabilitado(s): {}. {} aviso(s).",
                         moved.len(),
                         errors.len()
+                    );
+                }
+            }
+            Some(Msg::RestoreCleanDone { restored, errors }) => {
+                self.busy = false;
+                self.receiver = None;
+                if errors.is_empty() {
+                    self.status = format!(
+                        "Restaurado(s) {} elemento(s) a su sitio original.",
+                        restored.len()
+                    );
+                } else {
+                    self.warnings = errors.clone();
+                    self.errors_open = true;
+                    self.status = format!(
+                        "Restaurado(s): {} de {}. Los que fallaron siguen en la Papelera.",
+                        restored.len(),
+                        restored.len() + errors.len()
                     );
                 }
             }
