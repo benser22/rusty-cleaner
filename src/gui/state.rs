@@ -66,7 +66,10 @@ pub enum Msg {
         bytes: u64,
         clean_restorable: usize,
         disable_pending: bool,
+        elevated: bool,
     },
+    /// The UAC relaunch failed or was cancelled: nothing happened.
+    ElevateFailed { error: String },
 }
 
 /// What the confirm dialog will actually do.
@@ -138,6 +141,9 @@ pub struct App {
     pub bin_status: Option<(usize, u64)>,
     /// Items of the last cleaning batch still in the Recycle Bin.
     pub clean_restorable: Option<usize>,
+    /// Whether the process runs with administrator rights; decided
+    /// once in the startup snapshot.
+    pub elevated: bool,
     /// Findings moved to the bin since the current scan; a restore
     /// puts them back in the table without re-scanning.
     cleaned_since_scan: Vec<Finding>,
@@ -174,7 +180,7 @@ impl App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, admin: bool) -> Self {
         theme::apply_win98_style(&cc.egui_ctx);
         let whitelist_paths = match whitelist::default_path() {
             Ok(path) => whitelist::load_from(&path),
@@ -182,7 +188,12 @@ impl App {
         };
 
         // No category is preselected: the user chooses what to scan.
-        let categories = BTreeSet::new();
+        // The `--admin` relaunch (UAC) asks for the system category
+        // checkbox to be there, still unticked.
+        let mut categories = BTreeSet::new();
+        if admin {
+            categories.insert(Category::System);
+        }
 
         let icon_image =
             egui::ColorImage::from_rgba_unmultiplied([32, 32], &crate::gui::icon_pixels());
@@ -212,6 +223,7 @@ impl App {
             pending_disable: None,
             bin_status: None,
             clean_restorable: None,
+            elevated: false,
             cleaned_since_scan: Vec::new(),
             disable_pending: None,
             bin_status_read: false,
@@ -370,6 +382,16 @@ impl App {
                 if shallow.contains(&Category::DevCache) {
                     findings.extend(discovery::projects::scan(&context, &mut warnings));
                 }
+                if shallow.contains(&Category::System) {
+                    if crate::ports::elevation::is_elevated() {
+                        let wuauserv = crate::ports::elevation::wuauserv_running();
+                        findings.extend(discovery::system::scan(&context, wuauserv, &mut warnings));
+                    } else {
+                        warnings.push(
+                            "La categoría sistema necesita el modo administrador: actívalo para explorar esas rutas.".into(),
+                        );
+                    }
+                }
                 if shallow.contains(&Category::AppCache) {
                     if let Some(inventory) = inventory.as_ref() {
                         findings.extend(discovery::caches::scan(
@@ -488,6 +510,35 @@ impl App {
         self.receiver = Some(rx);
     }
 
+    /// Asks for the opt-in admin mode: relaunches this exe through
+    /// UAC with `--admin`. A cancelled prompt just reports; nothing
+    /// else changes.
+    pub fn start_elevate(&mut self, ctx: &egui::Context) {
+        self.busy = true;
+        self.status = "Esperando el aviso de UAC…".into();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = std::env::current_exe()
+                .map_err(|error| format!("no se pudo resolver el ejecutable: {error}"))
+                .and_then(|exe| {
+                    crate::ports::elevation::relaunch_elevated(exe.as_os_str(), &["--admin"])
+                });
+            let _ = tx.send(Msg::ElevateFailed {
+                error: match result {
+                    Ok(()) => {
+                        // The elevated instance is up: this one quits.
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        std::process::exit(0);
+                    }
+                    Err(error) => error,
+                },
+            });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
     /// Restores the last cleaning batch from the Recycle Bin, in a
     /// worker thread.
     pub fn start_restore_clean(&mut self, ctx: &egui::Context) {
@@ -545,11 +596,13 @@ impl App {
             let disable_pending = system_actions::default_path()
                 .ok()
                 .is_some_and(|path| system_actions::has_pending(&path));
+            let elevated = crate::ports::elevation::is_elevated();
             let _ = tx.send(Msg::BinStatus {
                 items,
                 bytes,
                 clean_restorable,
                 disable_pending,
+                elevated,
             });
             ctx.request_repaint();
         });
@@ -711,6 +764,7 @@ impl App {
                     | Msg::Apps { .. }
                     | Msg::DisableDone { .. }
                     | Msg::RestoreDone { .. }
+                    | Msg::ElevateFailed { .. }
                     | Msg::RestoreCleanDone { .. }
                     | Msg::EmptyDone { .. }
                     | Msg::BinStatus { .. }),
@@ -877,11 +931,18 @@ impl App {
                 bytes,
                 clean_restorable,
                 disable_pending,
+                elevated,
             }) => {
                 self.receiver = None;
                 self.bin_status = Some((items, bytes));
                 self.clean_restorable = Some(clean_restorable);
                 self.disable_pending = Some(disable_pending);
+                self.elevated = elevated;
+            }
+            Some(Msg::ElevateFailed { error }) => {
+                self.busy = false;
+                self.receiver = None;
+                self.status = error;
             }
             Some(Msg::EmptyDone { error }) => {
                 self.busy = false;

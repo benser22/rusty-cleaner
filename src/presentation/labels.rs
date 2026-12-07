@@ -12,6 +12,7 @@ pub fn category_label(category: Option<Category>) -> &'static str {
         Some(Category::DevCache) => "Cachés de desarrollo",
         Some(Category::AppCache) => "Cachés de apps",
         Some(Category::AppLeftover) => "Restos de apps",
+        Some(Category::System) => "Sistema (admin)",
         None => "Búsqueda",
     }
 }

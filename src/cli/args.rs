@@ -21,6 +21,8 @@ pub enum CategoryArg {
     AppCache,
     /// Leftovers of uninstalled apps (deep footprint analysis)
     AppLeftover,
+    /// Fixed system locations (admin mode only)
+    System,
 }
 
 impl CategoryArg {
@@ -32,6 +34,7 @@ impl CategoryArg {
             CategoryArg::DevCache => Category::DevCache,
             CategoryArg::AppCache => Category::AppCache,
             CategoryArg::AppLeftover => Category::AppLeftover,
+            CategoryArg::System => Category::System,
         }
     }
 
@@ -43,6 +46,7 @@ impl CategoryArg {
             CategoryArg::DevCache,
             CategoryArg::AppCache,
             CategoryArg::AppLeftover,
+            CategoryArg::System,
         ]
     }
 }
@@ -77,6 +81,11 @@ impl RecommendationArg {
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
+    /// GUI-only marker: set by the admin-mode relaunch so the
+    /// elevated instance preselects the System category. Hidden from
+    /// help; the CLI dispatch ignores it.
+    #[arg(long, hide = true)]
+    pub admin: bool,
 }
 
 #[derive(Subcommand, Debug)]

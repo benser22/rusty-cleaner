@@ -41,16 +41,35 @@ pub fn toolbar(app: &mut App, ctx: &egui::Context) {
                         Category::DevCache,
                         Category::AppCache,
                         Category::AppLeftover,
+                        Category::System,
                     ] {
                         let label = crate::presentation::labels::category_label(Some(category));
+                        // The system category only scans with admin
+                        // rights: the checkbox stays out of reach
+                        // until the opt-in admin mode is on.
+                        let enabled = category != Category::System || app.elevated;
                         let mut on = app.categories.contains(&category);
-                        if ui.checkbox(&mut on, label).changed() {
+                        let checkbox = ui.add_enabled(
+                            enabled,
+                            egui::Checkbox::new(&mut on, label),
+                        );
+                        if !enabled && checkbox.hovered() {
+                            checkbox.clone().on_hover_text(
+                                "Requiere el modo administrador: pulsa «Modo admin…» para activarlo (UAC).",
+                            );
+                        }
+                        if checkbox.changed() {
                             if on {
                                 app.categories.insert(category);
                             } else {
                                 app.categories.remove(&category);
                             }
                         }
+                    }
+                    // Opt-in admin mode: one explicit button, UAC is
+                    // the confirmation. Hidden once elevated.
+                    if !app.elevated && widgets::button98(ui, "Modo admin…", egui::vec2(90.0, 20.0), !app.busy) {
+                        app.start_elevate(ctx);
                     }
                 });
             });

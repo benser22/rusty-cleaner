@@ -20,7 +20,7 @@ fn main() {
     match cli.command {
         // No subcommand: open the GUI (also on double-click of the exe)
         None => {
-            if let Err(e) = gui::run() {
+            if let Err(e) = gui::run(cli.admin) {
                 eprintln!("error al abrir la interfaz: {e}");
                 std::process::exit(1);
             }

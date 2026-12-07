@@ -108,6 +108,18 @@ pub fn run(options: Options) {
                 &mut warnings,
             ));
         }
+        // Fixed system locations: the admin mode only, never
+        // autoselected. Without elevation there is nothing to read.
+        if shallow.contains(&Category::System) {
+            if crate::ports::elevation::is_elevated() {
+                let wuauserv = crate::ports::elevation::wuauserv_running();
+                findings.extend(discovery::system::scan(&context, wuauserv, &mut warnings));
+            } else {
+                eprintln!(
+                    "aviso: la categoría sistema requiere permisos de administrador; ejecuta la consola elevada para explorarla"
+                );
+            }
+        }
         findings.retain(|finding| {
             if safety::is_excluded(&finding.path, &excluded) {
                 eprintln!("aviso: excluido: {}", finding.path);

@@ -73,6 +73,10 @@ pub enum Category {
     AppCache,
     /// Leftovers of uninstalled apps (the deep footprint engine).
     AppLeftover,
+    /// Fixed system locations (system Temp, Windows Update cache,
+    /// previous installs, servicing logs, dumps). Only scanned in the
+    /// admin mode; never preselected.
+    System,
 }
 
 /// Special scan behaviors that a plain path pattern cannot express.
@@ -1342,6 +1346,9 @@ fn base(
         Category::DevCache => RuleClass::DownloadableCache,
         Category::AppCache => RuleClass::DownloadableCache,
         Category::AppLeftover => RuleClass::OrphanData,
+        // System locations have no catalog rules; this only keeps the
+        // match exhaustive.
+        Category::System => RuleClass::DiagnosticLog,
     };
     Rule {
         id: id.into(),
