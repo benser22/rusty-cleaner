@@ -22,7 +22,20 @@ pub fn bar(app: &mut App, ctx: &egui::Context) {
                     if widgets::button98(ui, "Actualizar", egui::vec2(90.0, 24.0), true) {
                         app.start_apps(ctx);
                     }
-                    if widgets::button98(ui, "Restaurar último", egui::vec2(120.0, 24.0), true) {
+                    // Disabled unless the system-actions manifest has
+                    // a batch to replay.
+                    let disable_restore = app.disable_pending == Some(true);
+                    if widgets::button98_tooltip(
+                        ui,
+                        "Restaurar último",
+                        egui::vec2(120.0, 24.0),
+                        disable_restore,
+                        if disable_restore {
+                            "Deshace la última deshabilitación de entradas del sistema."
+                        } else {
+                            "No hay deshabilitaciones que restaurar."
+                        },
+                    ) {
                         app.start_restore(ctx);
                     }
                     ui.separator();

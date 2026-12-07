@@ -59,8 +59,14 @@ pub enum Msg {
     },
     /// The Recycle Bin was emptied (or the attempt failed).
     EmptyDone { error: Option<String> },
-    /// Item count and size of the Recycle Bin, for the tab-bar tooltip.
-    BinStatus { items: usize, bytes: u64 },
+    /// Recycle Bin summary plus whether each restore has a pending
+    /// batch, for the tab-bar tooltip and the restore buttons.
+    BinStatus {
+        items: usize,
+        bytes: u64,
+        clean_restorable: usize,
+        disable_pending: bool,
+    },
 }
 
 /// What the confirm dialog will actually do.
@@ -130,6 +136,13 @@ pub struct App {
     /// Recycle Bin summary for the empty-trash tooltip: item count
     /// and total original size; `None` until first read.
     pub bin_status: Option<(usize, u64)>,
+    /// Items of the last cleaning batch still in the Recycle Bin.
+    pub clean_restorable: Option<usize>,
+    /// Findings moved to the bin since the current scan; a restore
+    /// puts them back in the table without re-scanning.
+    cleaned_since_scan: Vec<Finding>,
+    /// Whether the system-actions manifest has a batch to restore.
+    pub disable_pending: Option<bool>,
     /// One-shot guard: the bin summary is read once at startup.
     bin_status_read: bool,
     pub about_open: bool,
@@ -198,6 +211,9 @@ impl App {
             confirm_kind: ConfirmKind::Clean,
             pending_disable: None,
             bin_status: None,
+            clean_restorable: None,
+            cleaned_since_scan: Vec::new(),
+            disable_pending: None,
             bin_status_read: false,
             about_open: false,
             inventory: None,
@@ -292,6 +308,7 @@ impl App {
     /// Applies a result batch and clears the selection. The whitelist
     /// has priority: nothing from it ever appears.
     pub fn set_results(&mut self, findings: Vec<Finding>, warnings: Vec<String>, origin: &str) {
+        self.cleaned_since_scan.clear();
         self.warnings = warnings;
         let blocked = self.load_whitelist();
         self.findings = findings
@@ -524,7 +541,16 @@ impl App {
         std::thread::spawn(move || {
             let mut warnings = Vec::new();
             let (items, bytes) = crate::ports::recycle::bin_stats(&mut warnings);
-            let _ = tx.send(Msg::BinStatus { items, bytes });
+            let clean_restorable = restore_clean::restorable_in_last();
+            let disable_pending = system_actions::default_path()
+                .ok()
+                .is_some_and(|path| system_actions::has_pending(&path));
+            let _ = tx.send(Msg::BinStatus {
+                items,
+                bytes,
+                clean_restorable,
+                disable_pending,
+            });
             ctx.request_repaint();
         });
         self.receiver = Some(rx);
@@ -734,6 +760,12 @@ impl App {
                 self.progress = None;
                 self.receiver = None;
                 self.bin_status_read = false;
+                self.cleaned_since_scan.extend(
+                    self.findings
+                        .iter()
+                        .filter(|f| moved_paths.contains(&f.path))
+                        .cloned(),
+                );
                 self.findings.retain(|f| !moved_paths.contains(&f.path));
                 self.checked = vec![false; self.findings.len()];
                 self.detail = None;
@@ -759,6 +791,7 @@ impl App {
             }) => {
                 self.busy = false;
                 self.receiver = None;
+                self.bin_status_read = false;
                 self.findings.retain(|f| !moved.contains(&f.path));
                 self.checked = vec![false; self.findings.len()];
                 self.detail = None;
@@ -789,6 +822,22 @@ impl App {
                 self.busy = false;
                 self.receiver = None;
                 self.bin_status_read = false;
+                // Restored items are leftovers again: they come back
+                // to the table straight from the scan they belonged
+                // to, no re-scan needed.
+                let mut back: Vec<Finding> = Vec::new();
+                self.cleaned_since_scan.retain(|f| {
+                    if restored.contains(&f.path) {
+                        back.push(f.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.findings.extend(back);
+                self.checked = vec![false; self.findings.len()];
+                self.detail = None;
+                self.rebuild_order();
                 if errors.is_empty() {
                     self.status = format!(
                         "Restaurado(s) {} elemento(s) a su sitio original.",
@@ -798,7 +847,7 @@ impl App {
                     self.warnings = errors.clone();
                     self.errors_open = true;
                     self.status = format!(
-                        "Restaurado(s): {} de {}. Los que fallaron siguen en la Papelera.",
+                        "Restaurado(s): {} de {}. Los avisos detallan lo que no se pudo.",
                         restored.len(),
                         restored.len() + errors.len()
                     );
@@ -807,6 +856,7 @@ impl App {
             Some(Msg::RestoreDone { restored, errors }) => {
                 self.busy = false;
                 self.receiver = None;
+                self.bin_status_read = false;
                 if errors.is_empty() {
                     self.status = format!(
                         "Restaurado(s): {}. La entrada vuelve a su sitio.",
@@ -822,9 +872,16 @@ impl App {
                     );
                 }
             }
-            Some(Msg::BinStatus { items, bytes }) => {
+            Some(Msg::BinStatus {
+                items,
+                bytes,
+                clean_restorable,
+                disable_pending,
+            }) => {
                 self.receiver = None;
                 self.bin_status = Some((items, bytes));
+                self.clean_restorable = Some(clean_restorable);
+                self.disable_pending = Some(disable_pending);
             }
             Some(Msg::EmptyDone { error }) => {
                 self.busy = false;

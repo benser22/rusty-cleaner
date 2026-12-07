@@ -108,6 +108,11 @@ pub fn move_to_trash_with_progress(
         progress(processed);
     }
 
+    if !moved_paths.is_empty() {
+        // Raw moves bypass the shell: the bin icon stays stale.
+        crate::ports::shell_notify::notify_bin_icon_changed();
+    }
+
     (moved_paths, moved_bytes, errors)
 }
 

@@ -79,7 +79,7 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
         const CHECK_W: f32 = 24.0;
         const RECOMMENDATION_W: f32 = 90.0;
         const CATEGORY_W: f32 = 140.0;
-        const KIND_W: f32 = 70.0;
+        const KIND_W: f32 = 130.0;
         const SIZE_W: f32 = 80.0;
         const MODIFIED_W: f32 = 115.0;
         const COPY_W: f32 = 90.0;
@@ -177,7 +177,7 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                     ) {
                         app.toggle_sort(SortKey::Path);
                     }
-                    header_cell(ui, COPY_W, "Copiar ruta", None);
+                    header_cell(ui, COPY_W, "Acciones", None);
                 });
 
                 // Rows follow the active sort (`order[row]` maps to
@@ -197,21 +197,10 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                     let row_ui = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         cell(ui, CHECK_W, ROW_H, |ui| {
-                            if finding.kind == Kind::Registry {
-                                // System entries are not trash: their
-                                // reversible disable needs its own
-                                // confirm, so they show an action button.
-                                if widgets::button98(ui, "off", egui::vec2(24.0, 16.0), !app.busy) {
-                                    app.confirm_kind = ConfirmKind::Disable;
-                                    app.pending_disable = Some(i);
-                                    app.confirm_open = true;
-                                }
-                            } else {
-                                ui.add_enabled(
-                                    selectable,
-                                    egui::Checkbox::new(&mut app.checked[i], ""),
-                                );
-                            }
+                            ui.add_enabled(
+                                selectable,
+                                egui::Checkbox::new(&mut app.checked[i], ""),
+                            );
                         });
                         cell(ui, RECOMMENDATION_W, ROW_H, |ui| {
                             recommendation_label(ui, finding);
@@ -222,7 +211,16 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                             ));
                         });
                         cell(ui, KIND_W, ROW_H, |ui| {
-                            ui.label(crate::presentation::labels::kind_label(finding.kind));
+                            // Same pattern as the path column: a
+                            // truncated label is left-aligned and can
+                            // never push the rest of the row out of
+                            // alignment.
+                            ui.add(
+                                egui::Label::new(crate::presentation::labels::kind_label(
+                                    finding.kind,
+                                ))
+                                .truncate(),
+                            );
                         });
                         cell(ui, SIZE_W, ROW_H, |ui| {
                             ui.label(crate::util::human(finding.size_bytes));
@@ -237,17 +235,27 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                             ui.add(egui::Label::new(&finding.path).truncate());
                         });
                         cell(ui, COPY_W, ROW_H, |ui| {
-                            // Icon centered in its cell; the review
-                            // badge, when present, sits left of it.
+                            // The actions cell: the disable button for
+                            // system entries comes first, then the copy
+                            // icon; the review badge goes at the end.
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    let spare = (COPY_W - 24.0).max(0.0);
-                                    let (pad, _) = ui.allocate_exact_size(
-                                        egui::vec2(spare / 2.0, ROW_H),
-                                        egui::Sense::hover(),
-                                    );
-                                    let _ = pad;
+                                    if finding.kind == Kind::Registry {
+                                        // System entries are not trash:
+                                        // their reversible disable has
+                                        // its own confirm.
+                                        if widgets::button98(
+                                            ui,
+                                            "off",
+                                            egui::vec2(24.0, 16.0),
+                                            !app.busy,
+                                        ) {
+                                            app.confirm_kind = ConfirmKind::Disable;
+                                            app.pending_disable = Some(i);
+                                            app.confirm_open = true;
+                                        }
+                                    }
                                     if copy_button98(ui, &finding.path) {
                                         app.status = format!("Ruta copiada: {}", finding.path);
                                     }
@@ -533,7 +541,25 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
             if widgets::button98(ui, "Desmarcar todo", egui::vec2(0.0, 24.0), true) {
                 app.checked = vec![false; app.findings.len()];
             }
-            if widgets::button98(ui, "Restaurar última limpieza", egui::vec2(0.0, 24.0), true) {
+            // Disabled unless items of the last batch are still in
+            // the Recycle Bin: a manifest batch whose items are gone
+            // would only produce failures.
+            let restorable = app.clean_restorable.unwrap_or(0);
+            let restore_enabled = restorable > 0;
+            let tooltip = if restore_enabled {
+                format!(
+                    "{restorable} elemento(s) de la última limpieza siguen en la Papelera; pulsa para devolverlos a su sitio."
+                )
+            } else {
+                "Nada restaurable: la última limpieza ya no está en la Papelera (se vació o se restauró a mano).".to_string()
+            };
+            if widgets::button98_tooltip(
+                ui,
+                "Restaurar última limpieza",
+                egui::vec2(0.0, 24.0),
+                restore_enabled,
+                &tooltip,
+            ) {
                 app.start_restore_clean(&ctx);
             }
         });

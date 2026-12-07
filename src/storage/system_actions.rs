@@ -69,6 +69,11 @@ pub fn load(path: &Path) -> Result<Vec<Batch>, CleanerError> {
     }
 }
 
+/// True when there is at least one batch, for enabling GUI buttons.
+pub fn has_pending(path: &Path) -> bool {
+    load(path).is_ok_and(|batches| !batches.is_empty())
+}
+
 /// Appends a batch to the manifest.
 pub fn append(path: &Path, batch: &Batch) -> Result<(), CleanerError> {
     let mut batches = load(path)?;
@@ -156,4 +161,22 @@ mod tests {
         std::fs::write(&path, "{ no soy json").unwrap();
         assert!(load(&path).is_err());
     }
+}
+
+#[test]
+fn pending_reflects_the_manifest_content() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("system-actions.json");
+    assert!(!has_pending(&path));
+    let batch = Batch {
+        done_at: "2026-12-07T10:00:00+01:00".into(),
+        entries: vec![ActionEntry {
+            kind: ActionKind::RunValue,
+            target: r"HKCU\...\Run\App".into(),
+            backup: None,
+            detail: None,
+        }],
+    };
+    append(&path, &batch).unwrap();
+    assert!(has_pending(&path));
 }

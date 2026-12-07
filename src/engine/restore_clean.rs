@@ -47,9 +47,14 @@ pub fn restore_last(manifest_path: &Path) -> Result<Vec<RestoreOutcome>, String>
         }
     }
 
+    let restored_any = outcomes.iter().any(|outcome| outcome.error.is_none());
     if outcomes.iter().all(|outcome| outcome.error.is_none()) {
         clean_manifest::drop_last(manifest_path)
             .map_err(|error| format!("no se pudo actualizar el manifiesto: {error}"))?;
+    }
+    if restored_any {
+        crate::ports::shell_notify::notify_all_views_refreshed();
+        crate::ports::shell_notify::notify_bin_icon_changed();
     }
     Ok(outcomes)
 }
@@ -85,13 +90,31 @@ pub fn record(from: &str, moved_paths: &[String]) {
     }
 }
 
-/// True when there is at least one batch to restore, for enabling GUI
-/// buttons cheaply.
-pub fn has_pending() -> bool {
-    clean_manifest::default_path()
-        .ok()
-        .and_then(|path| clean_manifest::load(&path).ok())
-        .is_some_and(|batches| !batches.is_empty())
+/// Number of items of the last batch that are still in the Recycle
+/// Bin and therefore restorable. A batch whose items are gone (the
+/// bin was emptied, or items were restored by hand) must not enable
+/// the restore button: the action would only report failures.
+pub fn restorable_in_last() -> usize {
+    let Some(path) = clean_manifest::default_path().ok() else {
+        return 0;
+    };
+    let Ok(batches) = clean_manifest::load(&path) else {
+        return 0;
+    };
+    let Some(last) = batches.last() else {
+        return 0;
+    };
+    let mut warnings = Vec::new();
+    let bin = recycle::entries(&mut warnings);
+    restorable_count(&last.moved, &bin)
+}
+
+/// Pure part of `restorable_in_last`, testable without a real bin.
+fn restorable_count(targets: &[String], bin: &[RecycleEntry]) -> usize {
+    targets
+        .iter()
+        .filter(|target| find_entry(bin, target).is_some())
+        .count()
 }
 
 #[cfg(test)]
@@ -105,6 +128,13 @@ mod tests {
             original: original.into(),
             size_bytes: 0,
         }
+    }
+
+    #[test]
+    fn restorable_count_needs_bin_matches() {
+        let bin = [entry(r"C:\a.txt"), entry(r"C:\b.txt")];
+        let targets: Vec<String> = vec![r"C:\a.txt".into(), r"C:\gone".into(), r"C:\B.TXT".into()];
+        assert_eq!(restorable_count(&targets, &bin), 2);
     }
 
     #[test]
