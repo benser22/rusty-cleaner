@@ -50,7 +50,9 @@ const MANIFEST_NAMES: &[&str] = &["cargo.toml", "package.json", "projectsettings
 const DOTNET_MANIFEST_EXTENSIONS: &[&str] = &["csproj", "sln"];
 
 /// Directories the walk never descends into: version control,
-/// sources, assets and the artifact folders themselves.
+/// sources, assets, the artifact folders themselves, personal folders
+/// (they are not dev roots) and tool data directories whose contents
+/// are extensions or caches, not user projects.
 const SKIPPED_DIR_NAMES: &[&str] = &[
     ".git",
     "src",
@@ -66,6 +68,35 @@ const SKIPPED_DIR_NAMES: &[&str] = &[
     "bin",
     ".vs",
     "testresults",
+    // Personal folders: never dev roots (plan §10.4).
+    "desktop",
+    "documents",
+    "downloads",
+    "pictures",
+    "videos",
+    "music",
+    "saved games",
+    "onedrive",
+    "dropbox",
+    "google drive",
+    "icloud drive",
+    // Tool data folders: extensions and caches, not user projects.
+    ".vscode",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".bun",
+    ".gradle",
+    ".m2",
+    ".nuget",
+    ".android",
+    ".docker",
+    ".kube",
+    ".ssh",
+    ".gnupg",
+    ".cache",
+    ".config",
+    ".local",
 ];
 
 /// Extra score when the project has been untouched for a long time.
@@ -420,6 +451,26 @@ mod tests {
             now: SystemTime::now() + Duration::from_secs(60 * 24 * 60 * 60),
         };
         assert!(scan(&soon, &mut Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn personal_folders_and_tool_dirs_are_not_dev_roots() {
+        let fx = Fixture::new();
+        // An extension folder inside .vscode is not a user project.
+        let ext = fx.project(".vscode\\extensions\\acme.tool-1.2");
+        fx.file(&ext.join("package.json"), b"{}");
+        fx.file(&ext.join("node_modules/pkg/index.js"), b"x");
+        // A project inside Downloads is personal territory.
+        let dl = fx.project("Downloads\\Electron\\temp-cleaner");
+        fx.file(&dl.join("package.json"), b"{}");
+        fx.file(&dl.join("node_modules/pkg/index.js"), b"x");
+        // Documents stay out too (plan: never touches documents).
+        let doc = fx.project("Documents\\codigos\\app");
+        fx.file(&doc.join("Cargo.toml"), b"[package]");
+        fx.file(&doc.join("target/debug.exe"), b"x");
+
+        let findings = fx.scan();
+        assert!(findings.is_empty(), "{findings:?}");
     }
 
     #[test]
