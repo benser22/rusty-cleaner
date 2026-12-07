@@ -12,7 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows::core::PCWSTR;
-use windows::Win32::UI::Shell::{SHChangeNotify, SHCNF_PATHW, SHCNE_UPDATEDIR};
+use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEDIR, SHCNF_PATHW};
 
 /// Asks the shell to re-enumerate the Recycle Bin folder the `$I`
 /// file lives in. `SHCNE_UPDATEDIR` is the coarsest but most robust

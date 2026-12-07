@@ -12,7 +12,7 @@ pub mod whitelist;
 use eframe::egui;
 
 use crate::domain::finding::Finding;
-use crate::gui::state::{App, Tab};
+use crate::gui::state::{App, ConfirmKind, Tab};
 use crate::gui::theme::{self, PANEL_BG};
 use crate::gui::widgets;
 
@@ -66,6 +66,10 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::button98(ui, "Acerca de…", egui::vec2(0.0, 24.0), true) {
                         app.about_open = true;
+                    }
+                    if widgets::button98(ui, "Vaciar Papelera…", egui::vec2(0.0, 24.0), true) {
+                        app.confirm_kind = ConfirmKind::EmptyTrash;
+                        app.confirm_open = true;
                     }
                 });
             });
