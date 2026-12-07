@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod inventory;
 pub mod leftovers;
 pub mod protect;
+pub mod restore_clean;
 pub mod safety;
 pub mod scanner;
 pub mod score;

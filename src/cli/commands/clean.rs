@@ -69,6 +69,9 @@ pub fn run(from: &Path, log_path: Option<PathBuf>) -> i32 {
     }
 
     let (moved_paths, moved_bytes, errors) = cleaner::move_to_trash(&chosen, &SystemTrash);
+    if !moved_paths.is_empty() {
+        crate::engine::restore_clean::record(&from.display().to_string(), &moved_paths);
+    }
     let mut results: Vec<MoveResult> = moved_paths
         .iter()
         .map(|path| MoveResult {

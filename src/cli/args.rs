@@ -98,6 +98,8 @@ pub enum Command {
     },
     /// Restores the last batch of disabled system entries
     Restore,
+    /// Moves the last cleaned batch back from the Recycle Bin
+    RestoreClean,
     /// Read-only inventory of installed applications
     Apps {
         #[arg(long, value_enum, default_value_t = AppsFormat::Table)]

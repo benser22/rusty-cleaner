@@ -48,6 +48,9 @@ fn main() {
         Some(Command::Restore) => {
             std::process::exit(commands::disable::run_restore());
         }
+        Some(Command::RestoreClean) => {
+            std::process::exit(commands::restoreclean::run());
+        }
         Some(Command::Scan {
             app,
             category,

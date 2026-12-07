@@ -3,5 +3,6 @@
 pub mod apps;
 pub mod clean;
 pub mod disable;
+pub mod restoreclean;
 pub mod scan;
 pub mod whitelist;
