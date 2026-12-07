@@ -100,6 +100,8 @@ pub enum Command {
     Restore,
     /// Moves the last cleaned batch back from the Recycle Bin
     RestoreClean,
+    /// Empties the Recycle Bin of every drive (irreversible)
+    EmptyTrash,
     /// Read-only inventory of installed applications
     Apps {
         #[arg(long, value_enum, default_value_t = AppsFormat::Table)]

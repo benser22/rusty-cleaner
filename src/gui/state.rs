@@ -57,6 +57,8 @@ pub enum Msg {
         restored: Vec<String>,
         errors: Vec<String>,
     },
+    /// The Recycle Bin was emptied (or the attempt failed).
+    EmptyDone { error: Option<String> },
 }
 
 /// What the confirm dialog will actually do.
@@ -66,6 +68,8 @@ pub enum ConfirmKind {
     Clean,
     /// Disable one system entry reversibly.
     Disable,
+    /// Empty the Recycle Bin of every drive (irreversible).
+    EmptyTrash,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -497,6 +501,21 @@ impl App {
         self.receiver = Some(rx);
     }
 
+    /// Empties the Recycle Bin, in a worker thread.
+    pub fn start_empty_trash(&mut self, ctx: &egui::Context) {
+        self.confirm_open = false;
+        self.busy = true;
+        self.status = "Vaciando la Papelera de reciclaje…".into();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let error = crate::ports::recycle::empty_all().err();
+            let _ = tx.send(Msg::EmptyDone { error });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
     /// Restores the last disable batch, in a worker thread.
     pub fn start_restore(&mut self, ctx: &egui::Context) {
         self.busy = true;
@@ -637,7 +656,8 @@ impl App {
                     | Msg::Apps { .. }
                     | Msg::DisableDone { .. }
                     | Msg::RestoreDone { .. }
-                    | Msg::RestoreCleanDone { .. }),
+                    | Msg::RestoreCleanDone { .. }
+                    | Msg::EmptyDone { .. }),
                 ) => {
                     terminal = Some(msg);
                     break;
@@ -768,6 +788,20 @@ impl App {
                         restored.len(),
                         restored.len() + errors.len()
                     );
+                }
+            }
+            Some(Msg::EmptyDone { error }) => {
+                self.busy = false;
+                self.receiver = None;
+                match error {
+                    Some(error) => {
+                        self.warnings = vec![error.clone()];
+                        self.errors_open = true;
+                        self.status = "No se pudo vaciar la Papelera; revisa los avisos.".into();
+                    }
+                    None => {
+                        self.status = "Papelera de reciclaje vaciada.".into();
+                    }
                 }
             }
             None => {}

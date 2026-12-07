@@ -51,6 +51,9 @@ fn main() {
         Some(Command::RestoreClean) => {
             std::process::exit(commands::restoreclean::run());
         }
+        Some(Command::EmptyTrash) => {
+            std::process::exit(commands::emptytrash::run());
+        }
         Some(Command::Scan {
             app,
             category,

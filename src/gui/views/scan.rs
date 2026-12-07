@@ -536,6 +536,10 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
             if widgets::button98(ui, "Restaurar última limpieza", egui::vec2(0.0, 24.0), true) {
                 app.start_restore_clean(&ctx);
             }
+            if widgets::button98(ui, "Vaciar Papelera…", egui::vec2(0.0, 24.0), true) {
+                app.confirm_kind = ConfirmKind::EmptyTrash;
+                app.confirm_open = true;
+            }
         });
     });
 }

@@ -161,6 +161,59 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<(), CleanerError> {
     Ok(())
 }
 
+/// Empties every drive's Recycle Bin through PowerShell's
+/// `Clear-RecycleBin -Force`: no unsafe Win32 in this crate. This is
+/// the one irreversible action of the app; the caller must confirm
+/// before invoking it.
+pub fn empty_all() -> Result<(), String> {
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Clear-RecycleBin -Force -ErrorAction Stop",
+        ])
+        .output()
+        .map_err(|error| format!("no se pudo ejecutar Clear-RecycleBin: {error}"))?;
+    interpret_empty_output(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+    .or_else(|error| {
+        // "File not found" and friends also happen on an already
+        // empty bin. Trust the bin itself: no restorable entries
+        // means there is nothing to empty.
+        let mut warnings = Vec::new();
+        if entries(&mut warnings).is_empty() {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// Classifies the PowerShell output: an empty bin raises an error the
+/// app treats as success, anything else is reported verbatim.
+fn interpret_empty_output(success: bool, stderr: &str) -> Result<(), String> {
+    if success {
+        return Ok(());
+    }
+    let text = stderr.trim();
+    let lowered = text.to_lowercase();
+    if lowered.contains("0x80270000")
+        || lowered.contains("0x80070002")
+        || lowered.contains("cannot find the file specified")
+        || lowered.contains("no puede encontrar el archivo especificado")
+    {
+        // "No objects found": the bin was already empty.
+        return Ok(());
+    }
+    Err(if text.is_empty() {
+        "Clear-RecycleBin falló sin explicación".into()
+    } else {
+        text.to_string()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,7 +311,10 @@ mod tests {
         let path = original.display().to_string();
         body.extend_from_slice(&((path.chars().count() as u32 + 1).to_le_bytes()));
         body.extend_from_slice(
-            &path.encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>(),
+            &path
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<u8>>(),
         );
         body.extend_from_slice(&[0, 0]);
         let i_file = write_i(tmp.path(), "FFFF66", &body);
@@ -307,4 +363,24 @@ mod tests {
         };
         assert!(restore_entry(&entry).is_err());
     }
+}
+
+#[test]
+fn an_already_empty_bin_is_a_success() {
+    assert!(
+        interpret_empty_output(false, "Clear-RecycleBin : (0x80270000) No hay objetos").is_ok()
+    );
+    // Windows 11 also reports an empty bin as file-not-found.
+    assert!(interpret_empty_output(
+        false,
+        "Clear-RecycleBin : El sistema no puede encontrar el archivo especificado"
+    )
+    .is_ok());
+}
+
+#[test]
+fn real_failures_come_through_verbatim() {
+    let error = interpret_empty_output(false, "acceso denegado").unwrap_err();
+    assert_eq!(error, "acceso denegado");
+    assert!(interpret_empty_output(false, "").is_err());
 }
