@@ -71,6 +71,16 @@ pub fn run(from: &Path, log_path: Option<PathBuf>) -> i32 {
     let (moved_paths, moved_bytes, errors) = cleaner::move_to_trash(&chosen, &SystemTrash);
     if !moved_paths.is_empty() {
         crate::engine::restore_clean::record(&from.display().to_string(), &moved_paths);
+        // Decision history: these were chosen to be cleaned.
+        let mut history = crate::storage::decision_history::default_path()
+            .map(|path| crate::storage::decision_history::load_from(&path))
+            .unwrap_or_default();
+        for path in &moved_paths {
+            history.record(path, crate::storage::decision_history::Decision::Clean);
+        }
+        if let Ok(disk) = crate::storage::decision_history::default_path() {
+            let _ = crate::storage::decision_history::save_to(&disk, &history);
+        }
     }
     let mut results: Vec<MoveResult> = moved_paths
         .iter()

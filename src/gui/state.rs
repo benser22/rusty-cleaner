@@ -2,7 +2,7 @@
 //! The GUI never runs business logic on the paint thread.
 
 use eframe::egui;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::mpsc::{self, Receiver};
 
 use crate::domain::assessment::Recommendation;
@@ -14,6 +14,7 @@ use crate::engine::{
 };
 use crate::gui::animation::SnakeScene;
 use crate::ports::{env, trash::SystemTrash};
+use crate::storage::decision_history::{self, Decision, DecisionHistory};
 use crate::storage::{clean_manifest, system_actions, whitelist};
 use crate::util;
 
@@ -116,6 +117,14 @@ pub struct App {
     pub whitelist_paths: Vec<String>,
     pub whitelist_input: String,
 
+    // Local decision history and what it suggests this scan
+    pub history: DecisionHistory,
+    /// Paths already counted in the current scan, so one checkbox
+    /// flicker is one decision, not ten.
+    pub decided_paths: HashSet<String>,
+    /// Whitelist candidates: paths kept three times, never cleaned.
+    pub wl_suggestions: Vec<String>,
+
     // Results and selection
     pub findings: Vec<Finding>,
     pub warnings: Vec<String>,
@@ -200,6 +209,9 @@ impl App {
         let icon_texture =
             cc.egui_ctx
                 .load_texture("app-icon", icon_image, egui::TextureOptions::NEAREST);
+        let history = decision_history::default_path()
+            .map(|path| decision_history::load_from(&path))
+            .unwrap_or_default();
 
         Self {
             icon_texture,
@@ -210,6 +222,9 @@ impl App {
             categories,
             whitelist_paths,
             whitelist_input: String::new(),
+            history,
+            decided_paths: HashSet::new(),
+            wl_suggestions: Vec::new(),
             findings: Vec::new(),
             warnings: Vec::new(),
             checked: Vec::new(),
@@ -285,6 +300,14 @@ impl App {
     /// the scan order is kept. Stable sort, so ties keep scan order.
     pub fn rebuild_order(&mut self) {
         let mut order: Vec<usize> = (0..self.findings.len()).collect();
+        // With no user sort, paths cleaned three times and never
+        // kept come first. Order only: the recommendation is intact.
+        if self.sort_key.is_none() {
+            let boost = self.history.prioritized();
+            order.sort_by_key(|&i| {
+                !boost.contains(&decision_history::normalized(&self.findings[i].path))
+            });
+        }
         if let Some(key) = self.sort_key {
             let findings = &self.findings;
             let desc = self.sort_desc;
@@ -330,6 +353,15 @@ impl App {
         scanner::dedupe_findings(&mut self.findings);
         self.checked = vec![false; self.findings.len()];
         self.detail = None;
+        self.decided_paths.clear();
+        let blocked_keys: HashSet<String> = blocked.iter().map(|p| p.to_lowercase()).collect();
+        self.wl_suggestions = self
+            .history
+            .suggests_whitelist()
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| !blocked_keys.contains(key))
+            .collect();
         self.select_safe();
         self.rebuild_order();
         self.status = scan_status_summary(&self.findings, &self.warnings, origin);
@@ -744,6 +776,47 @@ impl App {
         self.receiver = Some(rx);
     }
 
+    /// Records one user decision about a path, once per scan, and
+    /// persists it best-effort.
+    pub fn record_decision(&mut self, path: &str, decision: Decision) {
+        let key = decision_history::normalized(path);
+        if !self.decided_paths.insert(key) {
+            return;
+        }
+        self.history.record(path, decision);
+        if let Ok(disk) = decision_history::default_path() {
+            let _ = decision_history::save_to(&disk, &self.history);
+        }
+    }
+
+    /// Applies a whitelist suggestion: adds the path, forgets the
+    /// history entry and drops matching rows from the table.
+    pub fn accept_suggestion(&mut self, path: &str) {
+        if !self
+            .whitelist_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(path))
+        {
+            self.whitelist_paths.push(path.to_string());
+            self.whitelist_save();
+        }
+        self.forget_suggestion(path);
+        self.findings
+            .retain(|finding| !finding.path.eq_ignore_ascii_case(path));
+        self.checked = vec![false; self.findings.len()];
+        self.rebuild_order();
+    }
+
+    /// Forgets a suggestion: the learning about that path is erased.
+    pub fn forget_suggestion(&mut self, path: &str) {
+        self.history.forget(path);
+        if let Ok(disk) = decision_history::default_path() {
+            let _ = decision_history::save_to(&disk, &self.history);
+        }
+        self.wl_suggestions
+            .retain(|p| !p.eq_ignore_ascii_case(path));
+    }
+
     pub fn whitelist_save(&mut self) {
         let Some(path) = whitelist::default_path().ok() else {
             self.status = "No se pudo resolver la ruta de la whitelist.".into();
@@ -827,6 +900,9 @@ impl App {
                 moved_paths,
                 errors,
             }) => {
+                for path in &moved_paths {
+                    self.record_decision(path, Decision::Clean);
+                }
                 self.busy = false;
                 self.progress = None;
                 self.receiver = None;

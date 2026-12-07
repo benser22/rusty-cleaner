@@ -9,6 +9,7 @@ use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
 use crate::gui::state::{App, ConfirmKind, SortKey};
 use crate::gui::theme::{self, DANGER, SUNKEN_BG, TEXT};
+use crate::storage::decision_history::Decision;
 
 use crate::gui::widgets;
 
@@ -88,6 +89,7 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
+    suggestions_row(app, ui);
     actions_row(app, ui);
     if let Some(note) = recommended_note(app) {
         widgets::hint(ui, &note);
@@ -200,8 +202,10 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                 });
 
                 // Rows follow the active sort (`order[row]` maps to
-                // the findings index).
-                for &i in &app.order {
+                // the findings index). Cloned: row actions mutate the
+                // app while the loop runs.
+                let order = app.order.clone();
+                for &i in &order {
                     let cursor = ui.cursor();
                     let row_rect = egui::Rect::from_min_max(
                         egui::pos2(cursor.left(), cursor.top()),
@@ -212,17 +216,23 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                     }
 
                     let selectable = app.findings[i].is_selectable();
-                    let finding = &app.findings[i];
+                    // Cloned: row actions mutate the app inside the
+                    // closure while the row renders.
+                    let finding = app.findings[i].clone();
+                    let row_path = finding.path.clone();
                     let row_ui = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         cell(ui, CHECK_W, ROW_H, |ui| {
-                            ui.add_enabled(
+                            let checkbox = ui.add_enabled(
                                 selectable,
                                 egui::Checkbox::new(&mut app.checked[i], ""),
                             );
+                            if checkbox.changed() && !app.checked[i] {
+                                app.record_decision(&row_path, Decision::Keep);
+                            }
                         });
                         cell(ui, RECOMMENDATION_W, ROW_H, |ui| {
-                            recommendation_label(ui, finding);
+                            recommendation_label(ui, &finding);
                         });
                         cell(ui, CATEGORY_W, ROW_H, |ui| {
                             ui.label(crate::presentation::labels::category_label(
@@ -303,6 +313,9 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                     );
                     if row.clicked() && selectable {
                         app.checked[i] = !app.checked[i];
+                        if !app.checked[i] {
+                            app.record_decision(&row_path, Decision::Keep);
+                        }
                     }
                     if row.hovered() {
                         app.detail = Some(i);
@@ -537,6 +550,31 @@ fn recommended_note(app: &App) -> Option<String> {
         summary.review.count,
         crate::util::human(summary.review.bytes),
     ))
+}
+
+/// Whitelist suggestions learned from the decision history: shown
+/// once per scan, with an explicit add/forget choice each.
+fn suggestions_row(app: &mut App, ui: &mut egui::Ui) {
+    if app.busy || app.wl_suggestions.is_empty() {
+        return;
+    }
+    ui.add_enabled_ui(!app.busy, |ui| {
+        for path in app.wl_suggestions.clone() {
+            ui.horizontal(|ui| {
+                widgets::hint(
+                    ui,
+                    "Llevas varias veces conservando esta ruta; ¿añadirla a la whitelist?",
+                );
+                if widgets::button98(ui, "Añadir a whitelist", egui::vec2(0.0, 20.0), true) {
+                    app.accept_suggestion(&path);
+                }
+                if widgets::button98(ui, "Olvidar", egui::vec2(0.0, 20.0), true) {
+                    app.forget_suggestion(&path);
+                }
+                ui.label(path.clone());
+            });
+        }
+    });
 }
 
 fn actions_row(app: &mut App, ui: &mut egui::Ui) {
