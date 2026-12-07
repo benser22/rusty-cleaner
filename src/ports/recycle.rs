@@ -21,6 +21,8 @@ pub struct RecycleEntry {
     pub r_file: PathBuf,
     /// Original path the item came from, as recorded in `$I`.
     pub original: String,
+    /// Original size, recorded in `$I` by every known layout.
+    pub size_bytes: u64,
 }
 
 /// Lists every restorable entry the process can read.
@@ -79,22 +81,22 @@ fn parse_i_file(path: &Path, warnings: &mut Vec<String>) -> Option<RecycleEntry>
         return None;
     }
     let version = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-    // Version 1 (Vista/7): path starts at 24, no flags field.
-    // Version 2 (Win10): a flags u64 sits at 24, path starts at 32.
-    // Windows 11 24H2 reuses v2 but stores the path length as u32 at
-    // 24 and the path from 28; a length is never 0 or 1, while the
-    // old flags only are, so the two are separable.
+    // Version 1 (Vista/7): time, size, path; path starts at 24.
+    // Version 2 (Win10): time, size, flags; path starts at 32.
+    // Windows 11 24H2 reuses v2 but stores the size at 8, the path
+    // length as u32 at 24 and the path from 28; a length is never 0
+    // or 1, while the old flags only are, so the two are separable.
     if version != 1 && version != 2 {
         return None;
     }
-    let path_offset = match version {
-        1 => 24,
+    let (size_bytes, path_offset) = match version {
+        1 => (u64::from_le_bytes(bytes[16..24].try_into().ok()?), 24),
         2 => {
             let leading = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
             if leading <= 1 {
-                32
+                (u64::from_le_bytes(bytes[16..24].try_into().ok()?), 32)
             } else {
-                28
+                (u64::from_le_bytes(bytes[8..16].try_into().ok()?), 28)
             }
         }
         _ => return None,
@@ -132,6 +134,7 @@ fn parse_i_file(path: &Path, warnings: &mut Vec<String>) -> Option<RecycleEntry>
         i_file: path.to_path_buf(),
         r_file,
         original,
+        size_bytes,
     })
 }
 
@@ -163,6 +166,14 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<(), CleanerError> {
     crate::ports::shell_notify::notify_recycle_changed(&entry.i_file);
     let _ = removed_i;
     Ok(())
+}
+
+/// Item count and total original size of the readable entries: the
+/// tooltip of the empty-trash button. Read-only, current user only.
+pub fn bin_stats(warnings: &mut Vec<String>) -> (usize, u64) {
+    let items = entries(warnings);
+    let bytes = items.iter().map(|entry| entry.size_bytes).sum();
+    (items.len(), bytes)
 }
 
 /// Empties every drive's Recycle Bin through PowerShell's
@@ -330,6 +341,7 @@ mod tests {
         let mut warnings = Vec::new();
         let entry = parse_i_file(&i_file, &mut warnings).unwrap();
         assert_eq!(entry.original, original.display().to_string());
+        assert_eq!(entry.size_bytes, 1);
         assert!(warnings.is_empty());
     }
 
@@ -346,6 +358,7 @@ mod tests {
             i_file,
             r_file,
             original: original.display().to_string(),
+            size_bytes: 0,
         };
         restore_entry(&entry).unwrap();
         assert_eq!(fs::read(&original).unwrap(), b"contenido");
@@ -366,6 +379,7 @@ mod tests {
             i_file,
             r_file,
             original: original.display().to_string(),
+            size_bytes: 0,
         };
         assert!(restore_entry(&entry).is_err());
     }

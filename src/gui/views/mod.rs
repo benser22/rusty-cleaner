@@ -67,7 +67,36 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                     if widgets::button98(ui, "Acerca de…", egui::vec2(0.0, 24.0), true) {
                         app.about_open = true;
                     }
-                    if widgets::button98(ui, "Vaciar Papelera…", egui::vec2(0.0, 24.0), true) {
+                    // The bin summary drives the button: disabled when
+                    // the bin is empty, so the permanent action is only
+                    // offered when there is something to lose.
+                    let (bin_enabled, tooltip) = match app.bin_status {
+                        Some((items, bytes)) if items > 0 => {
+                            let noun = if items == 1 { "elemento" } else { "elementos" };
+                            (
+                                true,
+                                format!(
+                                    "La Papelera tiene {items} {noun} ({}). Vaciarla es permanente.",
+                                    crate::util::human(bytes)
+                                ),
+                            )
+                        }
+                        Some(_) => (
+                            false,
+                            "La Papelera está vacía. Nada que vaciar.".to_string(),
+                        ),
+                        None => (
+                            false,
+                            "Consultando la Papelera de reciclaje…".to_string(),
+                        ),
+                    };
+                    if widgets::button98_tooltip(
+                        ui,
+                        "Vaciar Papelera",
+                        egui::vec2(0.0, 24.0),
+                        bin_enabled,
+                        &tooltip,
+                    ) {
                         app.confirm_kind = ConfirmKind::EmptyTrash;
                         app.confirm_open = true;
                     }

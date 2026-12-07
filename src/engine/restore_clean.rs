@@ -103,6 +103,7 @@ mod tests {
             i_file: PathBuf::from(r"C:\$Recycle.Bin\sid\$IAAAA11"),
             r_file: PathBuf::from(r"C:\$Recycle.Bin\sid\$RAAAA11"),
             original: original.into(),
+            size_bytes: 0,
         }
     }
 

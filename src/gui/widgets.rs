@@ -60,6 +60,21 @@ pub fn button98(ui: &mut egui::Ui, text: &str, min_size: egui::Vec2, enabled: bo
     button98_colored(ui, text, min_size, enabled, TEXT)
 }
 
+/// Like `button98`, with a hover tooltip (e.g. the Recycle Bin
+/// summary next to an irreversible action).
+pub fn button98_tooltip(
+    ui: &mut egui::Ui,
+    text: &str,
+    min_size: egui::Vec2,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let response = paint_button98(ui, text, min_size, enabled, WIN_BG, TEXT, BODY_FONT);
+    let clicked = response.clicked();
+    response.on_hover_text(tooltip.to_string());
+    enabled && clicked
+}
+
 /// Like `button98`, but with its own text color (e.g. a warning).
 pub fn button98_colored(
     ui: &mut egui::Ui,
@@ -102,6 +117,29 @@ pub fn button98_sized(
     text_color: egui::Color32,
     font_size: f32,
 ) -> bool {
+    let response = paint_button98(
+        ui,
+        text,
+        min_size,
+        enabled,
+        face_override,
+        text_color,
+        font_size,
+    );
+    enabled && response.clicked()
+}
+
+/// The hand-painted Win98 button; callers decide what to do with the
+/// response (click, tooltip, hover state).
+fn paint_button98(
+    ui: &mut egui::Ui,
+    text: &str,
+    min_size: egui::Vec2,
+    enabled: bool,
+    face_override: egui::Color32,
+    text_color: egui::Color32,
+    font_size: f32,
+) -> egui::Response {
     let font = egui::FontId::proportional(font_size);
     let text_size = ui
         .painter()
@@ -131,7 +169,7 @@ pub fn button98_sized(
         egui::FontId::proportional(font_size),
         color,
     );
-    enabled && response.clicked()
+    response
 }
 
 /// Win98 combo button. Returns (pressed, rect, hovered).

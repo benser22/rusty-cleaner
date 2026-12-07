@@ -59,6 +59,8 @@ pub enum Msg {
     },
     /// The Recycle Bin was emptied (or the attempt failed).
     EmptyDone { error: Option<String> },
+    /// Item count and size of the Recycle Bin, for the tab-bar tooltip.
+    BinStatus { items: usize, bytes: u64 },
 }
 
 /// What the confirm dialog will actually do.
@@ -125,6 +127,11 @@ pub struct App {
     pub confirm_kind: ConfirmKind,
     /// The finding the Disable confirm targets.
     pub pending_disable: Option<usize>,
+    /// Recycle Bin summary for the empty-trash tooltip: item count
+    /// and total original size; `None` until first read.
+    pub bin_status: Option<(usize, u64)>,
+    /// One-shot guard: the bin summary is read once at startup.
+    bin_status_read: bool,
     pub about_open: bool,
     /// App inventory of the Apps tab; `None` until first read.
     pub inventory: Option<inventory::Inventory>,
@@ -190,6 +197,8 @@ impl App {
             confirm_open: false,
             confirm_kind: ConfirmKind::Clean,
             pending_disable: None,
+            bin_status: None,
+            bin_status_read: false,
             about_open: false,
             inventory: None,
             apps_running_only: false,
@@ -501,6 +510,26 @@ impl App {
         self.receiver = Some(rx);
     }
 
+    /// Reads the Recycle Bin summary in a light worker thread, once
+    /// at startup and after every action that changes the bin.
+    pub fn refresh_bin_status(&mut self, ctx: &egui::Context) {
+        // Never race a running worker: the shared channel is one at
+        // a time, and a busy app will refresh after its action lands.
+        if self.busy || self.receiver.is_some() || self.bin_status_read {
+            return;
+        }
+        self.bin_status_read = true;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut warnings = Vec::new();
+            let (items, bytes) = crate::ports::recycle::bin_stats(&mut warnings);
+            let _ = tx.send(Msg::BinStatus { items, bytes });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
     /// Empties the Recycle Bin, in a worker thread.
     pub fn start_empty_trash(&mut self, ctx: &egui::Context) {
         self.confirm_open = false;
@@ -657,7 +686,8 @@ impl App {
                     | Msg::DisableDone { .. }
                     | Msg::RestoreDone { .. }
                     | Msg::RestoreCleanDone { .. }
-                    | Msg::EmptyDone { .. }),
+                    | Msg::EmptyDone { .. }
+                    | Msg::BinStatus { .. }),
                 ) => {
                     terminal = Some(msg);
                     break;
@@ -703,6 +733,7 @@ impl App {
                 self.busy = false;
                 self.progress = None;
                 self.receiver = None;
+                self.bin_status_read = false;
                 self.findings.retain(|f| !moved_paths.contains(&f.path));
                 self.checked = vec![false; self.findings.len()];
                 self.detail = None;
@@ -757,6 +788,7 @@ impl App {
             Some(Msg::RestoreCleanDone { restored, errors }) => {
                 self.busy = false;
                 self.receiver = None;
+                self.bin_status_read = false;
                 if errors.is_empty() {
                     self.status = format!(
                         "Restaurado(s) {} elemento(s) a su sitio original.",
@@ -790,9 +822,14 @@ impl App {
                     );
                 }
             }
+            Some(Msg::BinStatus { items, bytes }) => {
+                self.receiver = None;
+                self.bin_status = Some((items, bytes));
+            }
             Some(Msg::EmptyDone { error }) => {
                 self.busy = false;
                 self.receiver = None;
+                self.bin_status_read = false;
                 match error {
                     Some(error) => {
                         self.warnings = vec![error.clone()];
