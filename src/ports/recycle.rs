@@ -157,7 +157,11 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<(), CleanerError> {
             entry.r_file.display()
         ))
     })?;
-    let _ = fs::remove_file(&entry.i_file);
+    let removed_i = fs::remove_file(&entry.i_file);
+    // The shell caches the bin view: without this it keeps showing
+    // the restored row until the user presses F5.
+    crate::ports::shell_notify::notify_recycle_changed(&entry.i_file);
+    let _ = removed_i;
     Ok(())
 }
 
