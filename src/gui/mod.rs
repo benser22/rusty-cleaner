@@ -142,6 +142,7 @@ impl eframe::App for App {
         views::tabs(self, ctx);
         match self.tab {
             Tab::Scan => views::scan::toolbar(self, ctx),
+            Tab::Apps => views::apps::bar(self, ctx),
             Tab::Whitelist => views::whitelist::bar(self, ctx),
         }
         // Panels first, CentralPanel last: otherwise the status bar

@@ -3,6 +3,7 @@
 //! state and HTML export).
 
 pub mod about;
+pub mod apps;
 pub mod confirm;
 pub mod scan;
 pub mod titlebar;
@@ -30,7 +31,11 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for (tab, label) in [(Tab::Scan, "Escáner"), (Tab::Whitelist, "Whitelist")] {
+                for (tab, label) in [
+                    (Tab::Scan, "Escáner"),
+                    (Tab::Apps, "Apps"),
+                    (Tab::Whitelist, "Whitelist"),
+                ] {
                     let selected = app.tab == tab;
                     let face = if selected {
                         theme::LIGHT_FACE
@@ -48,10 +53,16 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                         app.tab = tab;
                         app.status = match tab {
                             Tab::Scan => "Solo lectura: escanear no modifica nada.".into(),
+                            Tab::Apps => {
+                                "Solo lectura: el inventario no modifica nada.".into()
+                            }
                             Tab::Whitelist => {
                                 "Estas rutas nunca se sugerirán ni se limpiarán.".into()
                             }
                         };
+                        if tab == Tab::Apps && app.inventory.is_none() && !app.busy {
+                            app.start_apps(ctx);
+                        }
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -79,6 +90,9 @@ pub fn results(app: &mut App, ctx: &egui::Context) {
         )
         .show(ctx, |ui| match app.tab {
             Tab::Whitelist => whitelist::list(app, ui),
+            Tab::Apps => {
+                apps::list(app, ui);
+            }
             _ => scan::findings(app, ui),
         });
 }
@@ -134,7 +148,7 @@ fn status_row(app: &mut App, ui: &mut egui::Ui) {
     // text truncates with an ellipsis and shows in full on hover.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let has_results = match app.tab {
-            Tab::Whitelist => false,
+            Tab::Whitelist | Tab::Apps => false,
             Tab::Scan => !app.findings.is_empty(),
         };
         if has_results

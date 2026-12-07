@@ -30,12 +30,17 @@ pub enum Msg {
     /// Interim clean progress: items already processed and total
     /// planned, delivered repeatedly while the worker works.
     Progress { done: usize, total: usize },
+    /// The app inventory of the Apps tab, collected read-only.
+    Apps {
+        inventory: inventory::Inventory,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
     Scan,
     Whitelist,
+    Apps,
 }
 
 /// Column the findings table is sorted by; `None` keeps scan order.
@@ -81,6 +86,10 @@ pub struct App {
     pub order: Vec<usize>,
     pub confirm_open: bool,
     pub about_open: bool,
+    /// App inventory of the Apps tab; `None` until first read.
+    pub inventory: Option<inventory::Inventory>,
+    /// Apps tab filter: only apps with a running process.
+    pub apps_running_only: bool,
     /// Modal listing the warnings of the last scan and the per-path
     /// errors of the last clean; auto-opens when a clean has errors.
     pub errors_open: bool,
@@ -140,6 +149,8 @@ impl App {
             order: Vec::new(),
             confirm_open: false,
             about_open: false,
+            inventory: None,
+            apps_running_only: false,
             errors_open: false,
             was_minimized: false,
             restore_repaint_until: None,
@@ -333,6 +344,27 @@ impl App {
         self.receiver = Some(rx);
     }
 
+    pub fn start_apps(&mut self, ctx: &egui::Context) {
+        self.busy = true;
+        self.status = "Leyendo el inventario de apps instaladas…".into();
+        let running_only = self.apps_running_only;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let vars = env::system_vars();
+            let mut inventory = inventory::collect(&vars);
+            if running_only {
+                inventory.apps.retain(|app| app.running);
+            }
+            inventory.apps.sort_by(|a, b| {
+                a.name.to_lowercase().cmp(&b.name.to_lowercase())
+            });
+            let _ = tx.send(Msg::Apps { inventory });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
     pub fn start_clean(&mut self, ctx: &egui::Context, indices: Vec<usize>) {
         let items: Vec<Finding> = indices
             .iter()
@@ -425,7 +457,7 @@ impl App {
                     self.progress = Some((done, total));
                     self.status = format!("Moviendo {done}/{total} elemento(s) a la Papelera…");
                 }
-                Ok(msg @ (Msg::Scan { .. } | Msg::Clean { .. })) => {
+                Ok(msg @ (Msg::Scan { .. } | Msg::Clean { .. } | Msg::Apps { .. })) => {
                     terminal = Some(msg);
                     break;
                 }
@@ -451,6 +483,16 @@ impl App {
             // The drain loop breaks on terminal messages only, so a
             // bare `Progress` never reaches this match.
             Some(Msg::Progress { .. }) => unreachable!(),
+            Some(Msg::Apps { inventory }) => {
+                self.busy = false;
+                self.receiver = None;
+                let total = inventory.apps.len();
+                let running = inventory.apps.iter().filter(|app| app.running).count();
+                self.inventory = Some(inventory);
+                self.status = format!(
+                    "Inventario: {total} app(s), {running} en uso. Solo lectura: nada se modifica."
+                );
+            }
             Some(Msg::Clean {
                 moved,
                 bytes,
