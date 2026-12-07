@@ -208,6 +208,7 @@ mod tests {
             install_location: None,
             executable: None,
             source: crate::domain::app::AppSource::Registry,
+            uninstall: None,
         }
     }
 

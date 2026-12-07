@@ -4,7 +4,7 @@
 
 use eframe::egui;
 
-use crate::gui::state::{AnalysisSort, App};
+use crate::gui::state::{AnalysisMode, AnalysisSort, App};
 use crate::gui::theme::SUNKEN_BG;
 use crate::gui::{theme, widgets};
 
@@ -18,18 +18,49 @@ pub fn bar(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!app.busy, |ui| {
+                    ui.label("Buscar:");
+                    mode_combo(app, ui);
                     if widgets::button98(ui, "Analizar", egui::vec2(100.0, 24.0), true) {
                         app.start_analysis(ctx);
                     }
                     ui.separator();
-                    ui.label("En la carpeta de usuario. Grandes ≥");
-                    size_combo(app, ui);
-                    ui.label("· Viejos ≥");
-                    age_combo(app, ui);
-                    ui.label("y 100 MiB.");
+                    match app.analysis_mode {
+                        AnalysisMode::LargeOld => {
+                            ui.label("En la carpeta de usuario. Grandes ≥");
+                            size_combo(app, ui);
+                            ui.label("· Viejos ≥");
+                            age_combo(app, ui);
+                            ui.label("y 100 MiB.");
+                        }
+                        AnalysisMode::Duplicates => {
+                            ui.label(
+                                "En la carpeta de usuario. Copias exactas, comparadas por hash SHA-256.",
+                            );
+                        }
+                    }
                 });
             });
         });
+}
+
+/// What to look for: large/old files or exact duplicates.
+fn mode_combo(app: &mut App, ui: &mut egui::Ui) {
+    let selected = match app.analysis_mode {
+        AnalysisMode::LargeOld => "Grandes y viejos",
+        AnalysisMode::Duplicates => "Duplicados",
+    };
+    widgets::combo98(ui, "an_mode", 130.0, selected, |ui| {
+        ui.selectable_value(
+            &mut app.analysis_mode,
+            AnalysisMode::LargeOld,
+            "Grandes y viejos",
+        );
+        ui.selectable_value(
+            &mut app.analysis_mode,
+            AnalysisMode::Duplicates,
+            "Duplicados",
+        );
+    });
 }
 
 /// Threshold selector for the «Grande» tag.
@@ -47,14 +78,11 @@ fn size_combo(app: &mut App, ui: &mut egui::Ui) {
         .find(|(value, _)| *value == current)
         .map(|(_, text)| *text)
         .unwrap_or("1 GiB");
-    egui::ComboBox::from_id_salt("an_large")
-        .selected_text(selected)
-        .width(90.0)
-        .show_ui(ui, |ui| {
-            for (value, text) in options {
-                ui.selectable_value(&mut app.analysis_limits.large_min, value, text);
-            }
-        });
+    widgets::combo98(ui, "an_large", 90.0, selected, |ui| {
+        for (value, text) in options {
+            ui.selectable_value(&mut app.analysis_limits.large_min, value, text);
+        }
+    });
 }
 
 /// Threshold selector for the «Viejo» tag.
@@ -71,26 +99,24 @@ fn age_combo(app: &mut App, ui: &mut egui::Ui) {
         .find(|(value, _)| *value == current)
         .map(|(_, text)| *text)
         .unwrap_or("1 año");
-    egui::ComboBox::from_id_salt("an_age")
-        .selected_text(selected)
-        .width(90.0)
-        .show_ui(ui, |ui| {
-            for (value, text) in options {
-                ui.selectable_value(&mut app.analysis_limits.old_age, value, text);
-            }
-        });
+    widgets::combo98(ui, "an_age", 90.0, selected, |ui| {
+        for (value, text) in options {
+            ui.selectable_value(&mut app.analysis_limits.old_age, value, text);
+        }
+    });
 }
 
 pub fn list(app: &mut App, ui: &mut egui::Ui) {
-    if app.busy && app.analysis.is_empty() {
-        // Same wait animation as the scan, not a static hint.
+    if app.busy {
+        // Every background action gets the snake, even with stale
+        // results on screen: the table hides while we work.
         app.snake.show(ui);
         return;
     }
     if app.analysis.is_empty() {
         widgets::hint(
             ui,
-            "Nada supera los criterios elegidos: ajusta los desplegables de arriba y pulsa «Analizar».",
+            "Nada supera los criterios elegidos: ajusta el modo y pulsa «Analizar».",
         );
         return;
     }
@@ -128,14 +154,28 @@ fn selected_row(app: &mut App, ui: &mut egui::Ui) {
             if widgets::button98(ui, "Marcar todo", egui::vec2(0.0, 24.0), true) {
                 app.analysis_checked = vec![true; app.analysis.len()];
             }
+            if app.analysis_mode == AnalysisMode::Duplicates
+                && widgets::button98(ui, "Marcar copias extra", egui::vec2(0.0, 24.0), true)
+            {
+                // Keep one copy per group; the rest get checked.
+                app.mark_extra_copies();
+            }
             if widgets::button98(ui, "Desmarcar todo", egui::vec2(0.0, 24.0), true) {
                 app.analysis_checked = vec![false; app.analysis.len()];
             }
-            ui.label(format!(
-                "Selección: {} ({}). Todo va a la Papelera; se puede restaurar.",
-                n,
-                crate::util::human(bytes)
-            ));
+            // Short on purpose: the line shares the row with the
+            // buttons.
+            ui.label(format!("Selección: {} ({}).", n, crate::util::human(bytes)));
+            if app.analysis_mode == AnalysisMode::Duplicates && app.dup_wasted > 0 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} grupos · {} recuperables.",
+                        app.dup_groups.len(),
+                        crate::util::human(app.dup_wasted)
+                    ))
+                    .strong(),
+                );
+            }
         });
     });
 }
@@ -290,11 +330,20 @@ fn table(app: &mut App, ui: &mut egui::Ui) {
                             }
                         });
                         widgets::table_cell(ui, TAG_W, ROW_H, |ui| {
-                            let tag = if finding.review { "Grande" } else { "Viejo" };
-                            let color = if finding.review {
-                                theme::REVIEW_YELLOW
-                            } else {
-                                theme::TEXT
+                            let (tag, color) = match app.dup_group_of[index] {
+                                Some(group) => {
+                                    let members = app.dup_groups[group].len();
+                                    let copy = app.dup_groups[group]
+                                        .iter()
+                                        .position(|&i| i == index)
+                                        .map(|position| position + 1)
+                                        .unwrap_or(0);
+                                    (format!("Duplicado {copy}/{members}"), theme::REVIEW_YELLOW)
+                                }
+                                None if finding.review => {
+                                    ("Grande".to_owned(), theme::REVIEW_YELLOW)
+                                }
+                                None => ("Viejo".to_owned(), theme::TEXT),
                             };
                             ui.label(egui::RichText::new(tag).strong().color(color));
                         });

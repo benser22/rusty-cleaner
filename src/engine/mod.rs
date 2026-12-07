@@ -6,6 +6,7 @@ pub mod cleaner;
 pub mod deep;
 pub mod disable;
 pub mod discovery;
+pub mod duplicates;
 pub mod inventory;
 pub mod leftovers;
 pub mod protect;

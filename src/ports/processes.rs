@@ -51,6 +51,7 @@ pub fn running_apps(vars: &BTreeMap<String, String>, warnings: &mut Vec<String>)
             install_location: None,
             executable: Some(executable.to_path_buf()),
             source: AppSource::Process,
+            uninstall: None,
         });
     }
     records

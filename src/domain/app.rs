@@ -46,6 +46,9 @@ pub struct AppRecord {
     pub install_location: Option<PathBuf>,
     pub executable: Option<PathBuf>,
     pub source: AppSource,
+    /// Raw uninstall command from the registry, when the record
+    /// comes from an uninstall key.
+    pub uninstall: Option<String>,
 }
 
 /// One app after merging all its sources.
@@ -59,6 +62,10 @@ pub struct InstalledApp {
     pub executables: Vec<PathBuf>,
     pub sources: Vec<AppSource>,
     pub running: bool,
+    /// Raw uninstall command from the registry; `None` for apps
+    /// without one (Store apps and other sources).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uninstall: Option<String>,
 }
 
 /// Lowercase, no bracketed tags, no version tokens, no punctuation and

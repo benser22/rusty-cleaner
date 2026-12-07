@@ -11,4 +11,5 @@ pub mod restore_point;
 pub mod shell_notify;
 pub mod sysproc;
 pub mod trash;
+pub mod uninstall;
 pub mod winrm;

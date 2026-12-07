@@ -542,6 +542,7 @@ mod tests {
         let inventory = Inventory::build(vec![crate::domain::app::AppRecord {
             name: "GoneApp 1.0".into(),
             source: crate::domain::app::AppSource::Registry,
+            uninstall: None,
             version: None,
             install_location: None,
             executable: None,

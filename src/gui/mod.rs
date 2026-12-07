@@ -154,6 +154,7 @@ impl eframe::App for App {
         views::warnings_dialog(self, ctx);
         views::confirm::dialog(self, ctx);
         views::analysis::confirm_dialog_public(self, ctx);
+        views::apps::confirm_dialog_public(self, ctx);
         views::about::dialog(self, ctx);
     }
 }

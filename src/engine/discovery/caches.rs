@@ -366,6 +366,7 @@ mod tests {
             install_location: None,
             executable: None,
             source: AppSource::Process,
+            uninstall: None,
         }
     }
 

@@ -331,6 +331,7 @@ mod tests {
             install_location: None,
             executable: None,
             source: AppSource::Registry,
+            uninstall: None,
         }])
     }
 
@@ -341,6 +342,7 @@ mod tests {
             install_location: None,
             executable: None,
             source: AppSource::Process,
+            uninstall: None,
         }])
     }
 

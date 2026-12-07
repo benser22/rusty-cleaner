@@ -243,6 +243,7 @@ fn shortcut_apps(vars: &BTreeMap<String, String>, warnings: &mut Vec<String>) ->
                     install_location: None,
                     executable: Some(target),
                     source: AppSource::Shortcut,
+                    uninstall: None,
                 });
             }
             Ok(None) => {}
@@ -334,12 +335,16 @@ fn push_new(apps: &mut Vec<InstalledApp>, record: AppRecord) {
         executables: record.executable.into_iter().collect(),
         sources: vec![record.source],
         running,
+        uninstall: record.uninstall,
     });
 }
 
 fn merge_record(app: &mut InstalledApp, record: AppRecord) {
     if app.version.is_none() {
         app.version = record.version;
+    }
+    if app.uninstall.is_none() {
+        app.uninstall = record.uninstall;
     }
     if app.install_location.is_none() {
         app.install_location = record.install_location;
@@ -444,6 +449,7 @@ mod tests {
             install_location: None,
             executable: None,
             source,
+            uninstall: None,
         }
     }
 
@@ -454,6 +460,7 @@ mod tests {
             install_location: Some(PathBuf::from(install)),
             executable: Some(PathBuf::from(exe)),
             source: AppSource::Registry,
+            uninstall: None,
         }
     }
 
@@ -492,6 +499,7 @@ mod tests {
                 install_location: None,
                 executable: Some(PathBuf::from(r"C:\Program Files\Acme\launcher.exe")),
                 source: AppSource::Shortcut,
+                uninstall: None,
             },
         ]);
 
@@ -514,6 +522,7 @@ mod tests {
                 install_location: None,
                 executable: Some(PathBuf::from(r"C:\Program Files\Acme\acme.exe")),
                 source: AppSource::Process,
+                uninstall: None,
             },
         ]);
 
@@ -529,6 +538,7 @@ mod tests {
             install_location: None,
             executable: Some(PathBuf::from(r"D:\Tools\portable.exe")),
             source: AppSource::Process,
+            uninstall: None,
         }]);
 
         assert_eq!(inventory.apps.len(), 1);
@@ -556,6 +566,7 @@ mod tests {
                 r"C:\Program Files\Microsoft Office\WINWORD.EXE",
             )),
             source: AppSource::Shortcut,
+            uninstall: None,
         };
 
         let inventory = Inventory::build(vec![word, excel, shortcut]);
@@ -597,6 +608,7 @@ mod tests {
                     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 )),
                 source: AppSource::AppPath,
+                uninstall: None,
             },
         ]);
 
@@ -615,6 +627,7 @@ mod tests {
                 )),
                 executable: None,
                 source: AppSource::Registry,
+                uninstall: None,
             },
             AppRecord {
                 name: "chrome".into(),
@@ -624,6 +637,7 @@ mod tests {
                     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 )),
                 source: AppSource::AppPath,
+                uninstall: None,
             },
         ]);
 
@@ -713,6 +727,7 @@ mod tests {
                 )),
                 executable: None,
                 source: AppSource::Package,
+                uninstall: None,
             },
         ]);
 
@@ -728,6 +743,7 @@ mod tests {
             install_location: None,
             executable: None,
             source: AppSource::Store,
+            uninstall: None,
         }]);
 
         assert!(inventory.is_installed("Samsung"));
@@ -753,6 +769,7 @@ mod tests {
                 install_location: None,
                 executable: None,
                 source: AppSource::Process,
+                uninstall: None,
             },
         ]);
         assert!(inventory.is_running("runner"));

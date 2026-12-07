@@ -3,6 +3,8 @@
 //! Scoop, Chocolatey and WinGet keep their apps in predictable folders. Their
 //! names are extra evidence: an app data folder that matches one of them is
 //! not a leftover. Missing folders degrade to silence; read errors warn.
+//! Each record also carries its manager's uninstall command, so the Apps
+//! tab can launch the official uninstaller for packaged apps.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,10 +20,14 @@ pub fn installed_apps(
 ) -> Vec<AppRecord> {
     let mut records = Vec::new();
     if let Some(root) = scoop_root(vars) {
-        read_dirs(&root.join("apps"), &mut records, warnings);
+        read_dirs(&root.join("apps"), &mut records, warnings, |name| {
+            format!("scoop uninstall {name}")
+        });
     }
     if let Some(root) = chocolatey_root(vars) {
-        read_dirs(&root.join("lib"), &mut records, warnings);
+        read_dirs(&root.join("lib"), &mut records, warnings, |name| {
+            format!("choco uninstall {name} -y")
+        });
     }
     if let Some(local) = vars.get("LOCALAPPDATA") {
         read_links(
@@ -52,8 +58,14 @@ fn chocolatey_root(vars: &BTreeMap<String, String>) -> Option<PathBuf> {
         })
 }
 
-/// One subdirectory per installed package.
-fn read_dirs(root: &Path, records: &mut Vec<AppRecord>, warnings: &mut Vec<String>) {
+/// One subdirectory per installed package; `uninstall_for` builds
+/// the manager's own uninstall command from the folder name.
+fn read_dirs(
+    root: &Path,
+    records: &mut Vec<AppRecord>,
+    warnings: &mut Vec<String>,
+    uninstall_for: impl Fn(&str) -> String,
+) {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
@@ -82,6 +94,9 @@ fn read_dirs(root: &Path, records: &mut Vec<AppRecord>, warnings: &mut Vec<Strin
             install_location: Some(path.clone()),
             executable: None,
             source: AppSource::Package,
+            // The folder name is the package id; the manager's own
+            // uninstaller runs in a visible console.
+            uninstall: Some(uninstall_for(name)),
         });
     }
 }
@@ -104,15 +119,22 @@ fn read_links(root: &Path, records: &mut Vec<AppRecord>, warnings: &mut Vec<Stri
         {
             continue;
         }
-        let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+        let Some(name) = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
         records.push(AppRecord {
-            name: name.to_string(),
+            name: name.clone(),
             version: None,
             install_location: None,
             executable: Some(path),
             source: AppSource::Package,
+            // The shim name usually matches the package name;
+            // winget resolves it interactively.
+            uninstall: Some(format!("winget uninstall {name}")),
         });
     }
 }

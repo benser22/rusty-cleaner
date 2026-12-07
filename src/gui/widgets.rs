@@ -286,6 +286,37 @@ pub fn progress_bar98(ui: &mut egui::Ui, width: f32, height: f32, fraction: Opti
 }
 
 /// Informative text without a box, for empty states.
+/// Standard height of bar buttons, shared by every bar control.
+pub const BUTTON_H: f32 = 24.0;
+
+/// Win98-styled dropdown with the same height as `button98`, so
+/// bars with mixed controls stay aligned. egui sizes the combo
+/// button from its text plus `button_padding`, so the padding is
+/// derived here to hit `BUTTON_H` exactly; the style change stays
+/// scoped to the child frame.
+pub fn combo98(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    selected: &str,
+    fill: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new().show(ui, |ui| {
+        let sample = ui.painter().layout_no_wrap(
+            "Ag".to_string(),
+            egui::FontId::proportional(theme::BODY_FONT),
+            TEXT,
+        );
+        let inner = sample.size().y.max(ui.spacing().icon_width);
+        let pad_y = ((BUTTON_H - inner) / 2.0).max(0.0);
+        ui.spacing_mut().button_padding = egui::vec2(ui.spacing().button_padding.x, pad_y);
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected)
+            .width(width)
+            .show_ui(ui, fill);
+    });
+}
+
 /// Height of every table header band.
 pub const HEADER_H: f32 = 22.0;
 

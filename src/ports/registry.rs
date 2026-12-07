@@ -82,6 +82,7 @@ fn store_record(key: &RegKey, subkey_name: &str) -> Option<AppRecord> {
         install_location,
         executable: None,
         source: AppSource::Store,
+        uninstall: None,
     })
 }
 
@@ -157,12 +158,16 @@ fn uninstall_record(key: &RegKey) -> Option<AppRecord> {
     }
     let install_location = string_value(key, "InstallLocation").and_then(|text| clean_path(&text));
     let executable = string_value(key, "DisplayIcon").and_then(|text| icon_executable(&text));
+    // The command Programas y características would run; empty
+    // strings are as good as absent.
+    let uninstall = string_value(key, "UninstallString").filter(|text| !text.trim().is_empty());
     Some(AppRecord {
         name,
         version: string_value(key, "DisplayVersion"),
         install_location,
         executable,
         source: AppSource::Registry,
+        uninstall,
     })
 }
 
@@ -202,6 +207,7 @@ fn read_app_paths(
             install_location: None,
             executable: Some(executable),
             source: AppSource::AppPath,
+            uninstall: None,
         });
     }
 }

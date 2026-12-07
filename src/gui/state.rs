@@ -71,9 +71,16 @@ pub enum Msg {
     },
     /// The UAC relaunch failed or was cancelled: nothing happened.
     ElevateFailed { error: String },
+    /// The uninstaller launch for one app finished.
+    UninstallDone { name: String, error: Option<String> },
     /// The disk analysis finished.
     Analysis {
         findings: Vec<Finding>,
+        /// Duplicate groups as indices into `findings` (empty when
+        /// the run was the large/old listing).
+        groups: Vec<Vec<usize>>,
+        /// Bytes recoverable by keeping one copy per duplicate group.
+        wasted: u64,
         error: Option<String>,
     },
     /// Selected analysis items were moved to the Recycle Bin.
@@ -111,6 +118,21 @@ pub enum AppsSort {
     Name,
     Version,
     Running,
+    /// By install location or first executable path.
+    Path,
+}
+
+/// Outcome of an analysis worker: findings, duplicate groups as
+/// finding indices, and wasted bytes for duplicates.
+type AnalysisOutcome = Result<(Vec<Finding>, Vec<Vec<usize>>, u64), String>;
+
+/// What the Análisis tab looks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisMode {
+    /// Large and old files.
+    LargeOld,
+    /// Exact duplicates by content hash.
+    Duplicates,
 }
 
 /// Column the analysis table is sorted by.
@@ -120,6 +142,8 @@ pub enum AnalysisSort {
     Size,
     Modified,
     Path,
+    /// Duplicate groups, one after another.
+    Group,
 }
 
 /// Column the findings table is sorted by; `None` keeps scan order.
@@ -155,8 +179,25 @@ pub struct App {
     pub analysis_limits: crate::engine::analysis::AnalysisLimits,
     pub analysis_sort: Option<AnalysisSort>,
     pub analysis_sort_desc: bool,
+    /// What the Análisis tab should look for next.
+    pub analysis_mode: AnalysisMode,
+    /// Duplicate groups as indices into `analysis`; empty unless the
+    /// last run was the duplicate search.
+    pub dup_groups: Vec<Vec<usize>>,
+    /// Bytes recoverable by keeping one copy per duplicate group.
+    pub dup_wasted: u64,
+    /// For each analysis item, its duplicate group index; `None`
+    /// when the item is not a duplicate.
+    pub dup_group_of: Vec<Option<usize>>,
     pub apps_sort: Option<AppsSort>,
     pub apps_sort_desc: bool,
+    /// Selected app row, as an index into the inventory; it drives
+    /// the bar's Desinstalar button and the selection band.
+    pub apps_selected: Option<usize>,
+    /// App row waiting for the uninstaller confirmation dialog.
+    pub pending_uninstall: Option<usize>,
+    /// Confirm dialog for launching an uninstaller.
+    pub apps_confirm_open: bool,
     pub analysis_confirm_open: bool,
 
     // Local decision history and what it suggests this scan
@@ -269,8 +310,15 @@ impl App {
             analysis_limits: Default::default(),
             analysis_sort: None,
             analysis_sort_desc: false,
+            analysis_mode: AnalysisMode::LargeOld,
+            dup_groups: Vec::new(),
+            dup_wasted: 0,
+            dup_group_of: Vec::new(),
             apps_sort: None,
             apps_sort_desc: false,
+            apps_selected: None,
+            pending_uninstall: None,
+            apps_confirm_open: false,
             analysis_confirm_open: false,
             history,
             decided_paths: HashSet::new(),
@@ -357,15 +405,32 @@ impl App {
     }
 
     /// The inventory in display order (stable, sorted when active).
-    pub fn sorted_apps(&self) -> Vec<&crate::domain::app::InstalledApp> {
-        let mut apps: Vec<&crate::domain::app::InstalledApp> = self
+    /// The path an app row shows: install location or first
+    /// executable, lowercase for sorting.
+    fn app_path(app: &crate::domain::app::InstalledApp) -> String {
+        app.install_location
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .or_else(|| {
+                app.executables
+                    .first()
+                    .map(|path| path.display().to_string())
+            })
+            .unwrap_or_default()
+            .to_lowercase()
+    }
+
+    /// The inventory in display order as `(index, app)` pairs; the
+    /// index points back into the inventory for selection.
+    pub fn sorted_apps(&self) -> Vec<(usize, &crate::domain::app::InstalledApp)> {
+        let mut apps: Vec<(usize, &crate::domain::app::InstalledApp)> = self
             .inventory
             .as_ref()
-            .map(|inv| inv.apps.iter().collect())
+            .map(|inv| inv.apps.iter().enumerate().collect())
             .unwrap_or_default();
         if let Some(key) = self.apps_sort {
             let desc = self.apps_sort_desc;
-            apps.sort_by(|a, b| {
+            apps.sort_by(|(_, a), (_, b)| {
                 let ord = match key {
                     AppsSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                     AppsSort::Version => a
@@ -374,6 +439,7 @@ impl App {
                         .unwrap_or("")
                         .cmp(b.version.as_deref().unwrap_or("")),
                     AppsSort::Running => a.running.cmp(&b.running),
+                    AppsSort::Path => Self::app_path(a).cmp(&Self::app_path(b)),
                 };
                 if desc {
                     ord.reverse()
@@ -395,6 +461,18 @@ impl App {
         }
     }
 
+    /// Checks every copy of every duplicate group except the first
+    /// (the suggested keeper). Only touches duplicates.
+    pub fn mark_extra_copies(&mut self) {
+        for members in &self.dup_groups {
+            for &index in members.iter().skip(1) {
+                if let Some(checked) = self.analysis_checked.get_mut(index) {
+                    *checked = true;
+                }
+            }
+        }
+    }
+
     /// Indices of the analysis items in display order.
     pub fn analysis_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.analysis.len()).collect();
@@ -407,6 +485,18 @@ impl App {
                     AnalysisSort::Size => x.size_bytes.cmp(&y.size_bytes),
                     AnalysisSort::Modified => x.modified.cmp(&y.modified),
                     AnalysisSort::Path => x.path.to_lowercase().cmp(&y.path.to_lowercase()),
+                    AnalysisSort::Group => {
+                        // Groups first (loose copies last), then paths
+                        // inside each group.
+                        (
+                            self.dup_group_of[a].unwrap_or(usize::MAX),
+                            x.path.to_lowercase(),
+                        )
+                            .cmp(&(
+                                self.dup_group_of[b].unwrap_or(usize::MAX),
+                                y.path.to_lowercase(),
+                            ))
+                    }
                 };
                 if desc {
                     ord.reverse()
@@ -614,37 +704,100 @@ impl App {
         self.receiver = Some(rx);
     }
 
-    /// Analyzes the user profile for large and old files, in a
-    /// worker thread. Read-only: nothing is touched.
+    /// Launches one app's own uninstaller, in a worker thread. The
+    /// action is external and irreversible; the dialog must have
+    /// confirmed it before this runs.
+    pub fn start_uninstall(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(inventory) = self.inventory.as_ref() else {
+            return;
+        };
+        let Some(app_entry) = inventory.apps.get(index).cloned() else {
+            return;
+        };
+        self.apps_confirm_open = false;
+        self.busy = true;
+        self.status = format!("Lanzando el desinstalador de '{}'…", app_entry.name);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = match crate::ports::uninstall::target(&app_entry) {
+                Some(target) => crate::ports::uninstall::launch(&target),
+                None => Err(
+                    "Esta app no expone un desinstalador; usa Configuración de Windows."
+                        .to_string(),
+                ),
+            };
+            let msg = match outcome {
+                Ok(()) => Msg::UninstallDone {
+                    name: app_entry.name.clone(),
+                    error: None,
+                },
+                Err(error) => Msg::UninstallDone {
+                    name: app_entry.name.clone(),
+                    error: Some(error),
+                },
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// Runs the analysis the Análisis tab has selected, in a worker
+    /// thread. Read-only: nothing is touched.
     pub fn start_analysis(&mut self, ctx: &egui::Context) {
         self.busy = true;
-        self.status = "Analizando la carpeta de usuario (solo lectura)…".into();
+        let mode = self.analysis_mode;
+        self.status = match mode {
+            AnalysisMode::LargeOld => "Analizando la carpeta de usuario (solo lectura)…".into(),
+            AnalysisMode::Duplicates => {
+                "Buscando duplicados en la carpeta de usuario (solo lectura)…".into()
+            }
+        };
         let limits = self.analysis_limits;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let outcome = (|| -> Result<Vec<Finding>, String> {
+            let outcome: AnalysisOutcome = (|| {
                 let profile = std::env::var("USERPROFILE")
                     .map(std::path::PathBuf::from)
                     .map_err(|_| "variable de entorno USERPROFILE no disponible".to_string())?;
                 let blocked = whitelist::default_path()
                     .map(|path| whitelist::load_from(&path))
                     .unwrap_or_default();
-                let mut findings = crate::engine::analysis::analyze(
-                    &[profile],
-                    std::time::SystemTime::now(),
-                    &limits,
-                );
-                findings.retain(|finding| !safety::is_excluded(&finding.path, &blocked));
-                Ok(findings)
+                match mode {
+                    AnalysisMode::LargeOld => {
+                        let mut findings = crate::engine::analysis::analyze(
+                            &[profile],
+                            std::time::SystemTime::now(),
+                            &limits,
+                        );
+                        findings.retain(|finding| !safety::is_excluded(&finding.path, &blocked));
+                        Ok((findings, Vec::new(), 0))
+                    }
+                    AnalysisMode::Duplicates => {
+                        let report = crate::engine::duplicates::find_duplicates(
+                            &[profile],
+                            &crate::engine::duplicates::DuplicateLimits::default(),
+                        );
+                        let report = report.filtered(|path| !safety::is_excluded(path, &blocked));
+                        let wasted = report.wasted_bytes();
+                        let (findings, groups) = crate::engine::duplicates::findings(&report);
+                        Ok((findings, groups, wasted))
+                    }
+                }
             })();
             let msg = match outcome {
-                Ok(findings) => Msg::Analysis {
+                Ok((findings, groups, wasted)) => Msg::Analysis {
                     findings,
+                    groups,
+                    wasted,
                     error: None,
                 },
                 Err(error) => Msg::Analysis {
                     findings: Vec::new(),
+                    groups: Vec::new(),
+                    wasted: 0,
                     error: Some(error),
                 },
             };
@@ -1083,6 +1236,7 @@ impl App {
                     | Msg::RestoreCleanDone { .. }
                     | Msg::EmptyDone { .. }
                     | Msg::BinStatus { .. }
+                    | Msg::UninstallDone { .. }
                     | Msg::Analysis { .. }
                     | Msg::AnalysisClean { .. }),
                 ) => {
@@ -1259,7 +1413,31 @@ impl App {
                 self.disable_pending = Some(disable_pending);
                 self.elevated = elevated;
             }
-            Some(Msg::Analysis { findings, error }) => {
+            Some(Msg::UninstallDone { name, error }) => {
+                self.busy = false;
+                self.progress = None;
+                self.receiver = None;
+                match error {
+                    None => {
+                        self.status = format!(
+                            "Desinstalador de '{name}' lanzado: sigue su propia ventana. La lista no se actualiza sola; pulsa «Actualizar» al terminar."
+                        );
+                        self.pending_uninstall = None;
+                        self.apps_selected = None;
+                    }
+                    Some(error) => {
+                        self.warnings = vec![error];
+                        self.errors_open = true;
+                        self.status = "No se pudo lanzar el desinstalador.".into();
+                    }
+                }
+            }
+            Some(Msg::Analysis {
+                findings,
+                groups,
+                wasted,
+                error,
+            }) => {
                 self.busy = false;
                 self.progress = None;
                 self.receiver = None;
@@ -1267,10 +1445,26 @@ impl App {
                     None => {
                         self.analysis = findings;
                         self.analysis_checked = vec![false; self.analysis.len()];
+                        self.dup_groups = groups;
+                        self.dup_wasted = wasted;
+                        self.dup_group_of = vec![None; self.analysis.len()];
+                        for (group, members) in self.dup_groups.iter().enumerate() {
+                            for &index in members {
+                                self.dup_group_of[index] = Some(group);
+                            }
+                        }
                         let bytes: u64 = self.analysis.iter().map(|f| f.size_bytes).sum();
                         self.status = if self.analysis.is_empty() {
-                            "Análisis: nada grande ni viejo en la carpeta de usuario. Solo lectura."
-                                .into()
+                            match self.analysis_mode {
+                                AnalysisMode::LargeOld => "Análisis: nada grande ni viejo en la carpeta de usuario. Solo lectura.".into(),
+                                AnalysisMode::Duplicates => "Análisis: ningún duplicado en la carpeta de usuario. Solo lectura.".into(),
+                            }
+                        } else if self.analysis_mode == AnalysisMode::Duplicates {
+                            format!(
+                                "Análisis: {} grupo(s) duplicado(s), {} recuperables. Solo lectura: nada se marca solo.",
+                                self.dup_groups.len(),
+                                crate::util::human(wasted)
+                            )
                         } else {
                             format!(
                                 "Análisis: {} elemento(s), {}. Solo lectura: nada se marca solo.",
@@ -1282,6 +1476,9 @@ impl App {
                     Some(error) => {
                         self.analysis.clear();
                         self.analysis_checked.clear();
+                        self.dup_groups.clear();
+                        self.dup_group_of.clear();
+                        self.dup_wasted = 0;
                         self.warnings = vec![error];
                         self.errors_open = true;
                         self.status = "El análisis terminó con avisos.".into();

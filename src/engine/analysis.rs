@@ -40,7 +40,7 @@ impl Default for AnalysisLimits {
 
 /// Directories the analysis never enters: app data lives in its own
 /// categories, dotfolders are tools' data.
-fn skip_dir(name: &str) -> bool {
+pub(crate) fn skip_dir(name: &str) -> bool {
     name.eq_ignore_ascii_case("AppData")
         || name.starts_with('.')
         || name.eq_ignore_ascii_case("node_modules")
