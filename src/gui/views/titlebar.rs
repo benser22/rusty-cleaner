@@ -1,6 +1,7 @@
 //! Retro title bar for the undecorated window: icon, title, the
-//! minimize/maximize/close buttons, window dragging, double-click
-//! maximize and edge resizing. No native frame remains.
+//! minimize/maximize/close buttons and window dragging. No native
+//! frame remains; the window size changes only through maximize,
+//! never by dragging edges.
 
 use eframe::egui;
 
@@ -87,8 +88,6 @@ pub fn title_bar(app: &mut App, ctx: &egui::Context) {
                 });
             });
         });
-
-    resize_zones(ctx);
 }
 
 /// One square title-bar button with a hand-painted glyph.
@@ -206,49 +205,4 @@ fn repaint_after_restore(app: &mut App, ctx: &egui::Context) {
 
 fn toggle_maximized(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized(ctx)));
-}
-
-/// Invisible resize borders: click (or drag) near an edge resizes
-/// the window, with the matching cursor icon.
-fn resize_zones(ctx: &egui::Context) {
-    use egui::{CursorIcon, ResizeDirection, ViewportCommand};
-
-    let screen = ctx.screen_rect();
-    let edge = 5.0;
-    let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else {
-        return;
-    };
-    let north = pos.y - screen.top() < edge;
-    let south = screen.bottom() - pos.y < edge;
-    let west = pos.x - screen.left() < edge;
-    let east = screen.right() - pos.x < edge;
-
-    let direction = match (north, south, east, west) {
-        (true, false, false, false) => Some(ResizeDirection::North),
-        (false, true, false, false) => Some(ResizeDirection::South),
-        (false, false, true, false) => Some(ResizeDirection::East),
-        (false, false, false, true) => Some(ResizeDirection::West),
-        (true, false, true, false) => Some(ResizeDirection::NorthEast),
-        (true, false, false, true) => Some(ResizeDirection::NorthWest),
-        (false, true, true, false) => Some(ResizeDirection::SouthEast),
-        (false, true, false, true) => Some(ResizeDirection::SouthWest),
-        _ => None,
-    };
-    let Some(direction) = direction else { return };
-
-    let cursor = match direction {
-        ResizeDirection::North => CursorIcon::ResizeNorth,
-        ResizeDirection::South => CursorIcon::ResizeSouth,
-        ResizeDirection::East => CursorIcon::ResizeEast,
-        ResizeDirection::West => CursorIcon::ResizeWest,
-        ResizeDirection::NorthEast => CursorIcon::ResizeNorthEast,
-        ResizeDirection::NorthWest => CursorIcon::ResizeNorthWest,
-        ResizeDirection::SouthEast => CursorIcon::ResizeSouthEast,
-        ResizeDirection::SouthWest => CursorIcon::ResizeSouthWest,
-    };
-    if ctx.input(|i| i.pointer.any_click()) {
-        ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
-    } else {
-        ctx.set_cursor_icon(cursor);
-    }
 }

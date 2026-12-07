@@ -14,11 +14,11 @@ use eframe::egui;
 
 use state::{App, Tab};
 
-pub fn run() -> Result<(), eframe::Error> {
+pub fn run(admin: bool) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rusty-Cleaner")
-            .with_inner_size([820.0, 560.0])
+            .with_inner_size([1024.0, 620.0])
             .with_icon(load_icon())
             // The native frame is replaced by the retro title bar in
             // `views::titlebar`.
@@ -30,7 +30,7 @@ pub fn run() -> Result<(), eframe::Error> {
         options,
         Box::new(|cc| {
             disable_rounded_corners(cc);
-            Ok(Box::new(App::new(cc)))
+            Ok(Box::new(App::new(cc, admin)))
         }),
     )
 }
