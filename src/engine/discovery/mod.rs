@@ -8,4 +8,5 @@ pub mod logs;
 pub mod orphans;
 pub mod projects;
 pub mod shortcuts;
+pub mod startup;
 pub mod versions;

@@ -29,6 +29,12 @@ pub fn revalidate(
             error: Some(reason.into()),
         };
 
+        if finding.kind == Kind::Registry {
+            rejected.push(reject(
+                "entrada del sistema: todavía no se limpia desde aquí",
+            ));
+            continue;
+        }
         if !inside_roots(&path, roots) {
             rejected.push(reject("ruta fuera del perfil del usuario"));
             continue;

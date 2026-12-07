@@ -135,6 +135,16 @@ pub fn run(options: Options) {
                 &options,
                 &mut warnings,
             ));
+            // System autostart and uninstall entries: read-only
+            // registry sources, skipped for single-app searches.
+            if app.is_none() {
+                findings.extend(discovery::startup::scan(
+                    &context,
+                    inventory,
+                    &excluded,
+                    &mut warnings,
+                ));
+            }
         }
     }
 

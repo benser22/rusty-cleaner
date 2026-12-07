@@ -31,9 +31,7 @@ pub enum Msg {
     /// planned, delivered repeatedly while the worker works.
     Progress { done: usize, total: usize },
     /// The app inventory of the Apps tab, collected read-only.
-    Apps {
-        inventory: inventory::Inventory,
-    },
+    Apps { inventory: inventory::Inventory },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -335,6 +333,13 @@ impl App {
                         &options,
                         &mut warnings,
                     ));
+                    // System autostart and uninstall entries: read-only.
+                    findings.extend(discovery::startup::scan(
+                        &context,
+                        inventory,
+                        &whitelisted,
+                        &mut warnings,
+                    ));
                 }
             }
 
@@ -356,9 +361,7 @@ impl App {
             if running_only {
                 inventory.apps.retain(|app| app.running);
             }
-            inventory.apps.sort_by(|a, b| {
-                a.name.to_lowercase().cmp(&b.name.to_lowercase())
-            });
+            inventory.apps.sort_by_key(|a| a.name.to_lowercase());
             let _ = tx.send(Msg::Apps { inventory });
             ctx.request_repaint();
         });

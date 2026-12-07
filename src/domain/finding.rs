@@ -14,6 +14,9 @@ pub enum Kind {
     File,
     /// A directory (measured recursively).
     Directory,
+    /// A registry or system entry shown as evidence. Its `path` is
+    /// synthetic (`HKCU\\...`) and it can never be sent to the trash.
+    Registry,
 }
 
 /// An item found by `scan` or `find`.
@@ -55,8 +58,9 @@ impl Finding {
     }
 
     /// True when the finding can be selected for cleaning. `Keep` is
-    /// reserved for user data and hard-protected paths.
+    /// reserved for user data and hard-protected paths, and registry
+    /// entries are evidence-only until system actions exist.
     pub fn is_selectable(&self) -> bool {
-        self.recommendation() != Recommendation::Keep
+        self.kind != Kind::Registry && self.recommendation() != Recommendation::Keep
     }
 }

@@ -51,6 +51,7 @@ pub fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Directory => "Carpeta",
         Kind::File => "Archivo",
+        Kind::Registry => "Entrada del sistema",
     }
 }
 

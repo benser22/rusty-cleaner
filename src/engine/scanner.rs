@@ -453,6 +453,8 @@ pub fn measure(path: &Path, warnings: &mut Vec<String>) -> Option<(Kind, u64, Op
     let (size_bytes, modified) = match kind {
         Kind::File => (meta.len(), meta.modified().ok()),
         Kind::Directory => walk(path, warnings, 0).unwrap_or((0, meta.modified().ok())),
+        // Registry entries carry no size and never reach `measure`.
+        Kind::Registry => (0, meta.modified().ok()),
     };
     Some((kind, size_bytes, modified))
 }

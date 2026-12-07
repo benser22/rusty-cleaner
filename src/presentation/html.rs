@@ -16,6 +16,7 @@ pub fn html(findings: &[Finding], warnings: &[String]) -> String {
         let kind = match finding.kind {
             Kind::Directory => "carpeta",
             Kind::File => "archivo",
+            Kind::Registry => "entrada del sistema",
         };
         let modified = finding
             .modified
