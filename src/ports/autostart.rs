@@ -519,8 +519,10 @@ pub fn set_service_start(service: &str, start: u32) -> std::io::Result<()> {
 /// name is its path under the Tasks folder without `.xml`.
 pub fn set_task_enabled(task_name: &str, enabled: bool) -> Result<(), String> {
     let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
-    let output = std::process::Command::new("schtasks")
-        .args(["/Change", "/TN", task_name, flag])
+    let mut command = std::process::Command::new("schtasks");
+    command.args(["/Change", "/TN", task_name, flag]);
+    crate::ports::sysproc::hidden(&mut command);
+    let output = command
         .output()
         .map_err(|error| format!("no se pudo ejecutar schtasks: {error}"))?;
     if output.status.success() {

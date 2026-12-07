@@ -166,12 +166,14 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<(), CleanerError> {
 /// the one irreversible action of the app; the caller must confirm
 /// before invoking it.
 pub fn empty_all() -> Result<(), String> {
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Clear-RecycleBin -Force -ErrorAction Stop",
-        ])
+    let mut command = std::process::Command::new("powershell");
+    command.args([
+        "-NoProfile",
+        "-Command",
+        "Clear-RecycleBin -Force -ErrorAction Stop",
+    ]);
+    crate::ports::sysproc::hidden(&mut command);
+    let output = command
         .output()
         .map_err(|error| format!("no se pudo ejecutar Clear-RecycleBin: {error}"))?;
     interpret_empty_output(

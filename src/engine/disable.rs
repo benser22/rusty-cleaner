@@ -290,8 +290,10 @@ fn restore_service(entry: &ActionEntry) -> Result<(), String> {
 
 fn restore_uninstall_entry(entry: &ActionEntry) -> Result<(), String> {
     let backup = entry.backup.as_deref().ok_or("sin backup registrado")?;
-    let output = std::process::Command::new("reg")
-        .args(["import", backup])
+    let mut command = std::process::Command::new("reg");
+    command.args(["import", backup]);
+    crate::ports::sysproc::hidden(&mut command);
+    let output = command
         .output()
         .map_err(|error| format!("no se pudo ejecutar reg import: {error}"))?;
     if output.status.success() {
