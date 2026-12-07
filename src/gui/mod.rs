@@ -143,6 +143,7 @@ impl eframe::App for App {
         views::tabs(self, ctx);
         match self.tab {
             Tab::Scan => views::scan::toolbar(self, ctx),
+            Tab::Analyze => views::analysis::bar(self, ctx),
             Tab::Apps => views::apps::bar(self, ctx),
             Tab::Whitelist => views::whitelist::bar(self, ctx),
         }
@@ -152,6 +153,7 @@ impl eframe::App for App {
         views::results(self, ctx);
         views::warnings_dialog(self, ctx);
         views::confirm::dialog(self, ctx);
+        views::analysis::confirm_dialog_public(self, ctx);
         views::about::dialog(self, ctx);
     }
 }

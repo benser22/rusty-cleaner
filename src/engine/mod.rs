@@ -1,6 +1,7 @@
 //! Detection and cleaning engine. Receives injected contexts; never touches
 //! neither the environment nor the system clock.
 
+pub mod analysis;
 pub mod cleaner;
 pub mod deep;
 pub mod disable;

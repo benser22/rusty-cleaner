@@ -12,6 +12,8 @@ pub const LIGHT_FACE: egui::Color32 = egui::Color32::from_rgb(0xDF, 0xDF, 0xDF);
 pub const TITLE_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0x80);
 pub const TEXT: egui::Color32 = egui::Color32::BLACK;
 pub const DANGER: egui::Color32 = egui::Color32::from_rgb(0xA0, 0x00, 0x00);
+/// Yellow of the «revisar» badge (classic Win98 warning tone).
+pub const REVIEW_YELLOW: egui::Color32 = egui::Color32::from_rgb(0xB8, 0x86, 0x00);
 pub const DISABLED: egui::Color32 = egui::Color32::from_rgb(0x40, 0x40, 0x40);
 
 pub const BODY_FONT: f32 = 13.0;
@@ -87,7 +89,10 @@ pub fn apply_win98_style(ctx: &egui::Context) {
     // turn black glyphs unreadable. The palette gray keeps black text
     // readable, like the Windows inactive selection.
     visuals.selection.bg_fill = BEVEL_DARK;
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, BEVEL_DARK);
+    // Selected glyphs stay black: the selection background is the
+    // palette gray, and egui paints the text with this stroke, so a
+    // dark stroke made the active combo row unreadable.
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, TEXT);
     visuals.extreme_bg_color = SUNKEN_BG;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     ctx.set_style(style);

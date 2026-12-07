@@ -13,12 +13,6 @@ use crate::storage::decision_history::Decision;
 
 use crate::gui::widgets;
 
-/// Yellow of the «revisar» badge (classic Win98 warning tone).
-const REVIEW_YELLOW: egui::Color32 = egui::Color32::from_rgb(0xB8, 0x86, 0x00);
-
-/// Dark gray of the header band, with white text over it.
-const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x60, 0x60, 0x60);
-
 pub fn toolbar(app: &mut App, ctx: &egui::Context) {
     egui::TopBottomPanel::top("scan_bar")
         .frame(
@@ -145,10 +139,10 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                 ui.painter().rect_filled(
                     egui::Rect::from_min_max(
                         egui::pos2(cursor.left(), cursor.top()),
-                        egui::pos2(cursor.left() + table_w, cursor.top() + HEADER_H),
+                        egui::pos2(cursor.left() + table_w, cursor.top() + widgets::HEADER_H),
                     ),
                     0.0,
-                    HEADER_BG,
+                    widgets::HEADER_BG,
                 );
 
                 // Sortable headers: click toggles asc/desc, and the
@@ -156,49 +150,54 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                 let arrow =
                     |app: &App, key: SortKey| (app.sort_key == Some(key)).then_some(app.sort_desc);
                 ui.horizontal(|ui| {
-                    header_cell(ui, CHECK_W, "✔", None);
-                    header_cell(ui, RECOMMENDATION_W, "Recomendación", None);
-                    if header_cell(
+                    widgets::table_header_cell(ui, CHECK_W, "✔", false, None);
+                    widgets::table_header_cell(ui, RECOMMENDATION_W, "Recomendación", false, None);
+                    if widgets::table_header_cell(
                         ui,
                         CATEGORY_W,
                         "Categoría",
-                        Some((SortKey::Category, arrow(app, SortKey::Category))),
+                        true,
+                        arrow(app, SortKey::Category),
                     ) {
                         app.toggle_sort(SortKey::Category);
                     }
-                    if header_cell(
+                    if widgets::table_header_cell(
                         ui,
                         KIND_W,
                         "Tipo",
-                        Some((SortKey::Kind, arrow(app, SortKey::Kind))),
+                        true,
+                        arrow(app, SortKey::Kind),
                     ) {
                         app.toggle_sort(SortKey::Kind);
                     }
-                    if header_cell(
+                    if widgets::table_header_cell(
                         ui,
                         SIZE_W,
                         "Tamaño",
-                        Some((SortKey::Size, arrow(app, SortKey::Size))),
+                        true,
+                        arrow(app, SortKey::Size),
                     ) {
                         app.toggle_sort(SortKey::Size);
                     }
-                    if header_cell(
+                    if widgets::table_header_cell(
                         ui,
                         MODIFIED_W,
                         "Modificado",
-                        Some((SortKey::Modified, arrow(app, SortKey::Modified))),
+                        true,
+                        arrow(app, SortKey::Modified),
                     ) {
                         app.toggle_sort(SortKey::Modified);
                     }
-                    if header_cell(
+                    if widgets::table_header_cell(
                         ui,
                         path_w,
                         "Ruta",
-                        Some((SortKey::Path, arrow(app, SortKey::Path))),
+                        true,
+                        arrow(app, SortKey::Path),
                     ) {
                         app.toggle_sort(SortKey::Path);
                     }
-                    header_cell(ui, COPY_W, "Acciones", None);
+                    widgets::table_header_cell(ui, COPY_W, "Acciones", false, None);
                 });
 
                 // Rows follow the active sort (`order[row]` maps to
@@ -222,7 +221,7 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                     let row_path = finding.path.clone();
                     let row_ui = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        cell(ui, CHECK_W, ROW_H, |ui| {
+                        widgets::table_cell(ui, CHECK_W, ROW_H, |ui| {
                             let checkbox = ui.add_enabled(
                                 selectable,
                                 egui::Checkbox::new(&mut app.checked[i], ""),
@@ -231,15 +230,15 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                                 app.record_decision(&row_path, Decision::Keep);
                             }
                         });
-                        cell(ui, RECOMMENDATION_W, ROW_H, |ui| {
+                        widgets::table_cell(ui, RECOMMENDATION_W, ROW_H, |ui| {
                             recommendation_label(ui, &finding);
                         });
-                        cell(ui, CATEGORY_W, ROW_H, |ui| {
+                        widgets::table_cell(ui, CATEGORY_W, ROW_H, |ui| {
                             ui.label(crate::presentation::labels::category_label(
                                 finding.category,
                             ));
                         });
-                        cell(ui, KIND_W, ROW_H, |ui| {
+                        widgets::table_cell(ui, KIND_W, ROW_H, |ui| {
                             // Same pattern as the path column: a
                             // truncated label is left-aligned and can
                             // never push the rest of the row out of
@@ -251,19 +250,19 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                                 .truncate(),
                             );
                         });
-                        cell(ui, SIZE_W, ROW_H, |ui| {
+                        widgets::table_cell(ui, SIZE_W, ROW_H, |ui| {
                             ui.label(crate::util::human(finding.size_bytes));
                         });
-                        cell(ui, MODIFIED_W, ROW_H, |ui| {
+                        widgets::table_cell(ui, MODIFIED_W, ROW_H, |ui| {
                             ui.label(crate::presentation::labels::modified_label(
                                 finding.modified,
                             ));
                         });
-                        cell(ui, path_w, ROW_H, |ui| {
+                        widgets::table_cell(ui, path_w, ROW_H, |ui| {
                             // Truncated; egui shows the full path on hover.
                             ui.add(egui::Label::new(&finding.path).truncate());
                         });
-                        cell(ui, COPY_W, ROW_H, |ui| {
+                        widgets::table_cell(ui, COPY_W, ROW_H, |ui| {
                             // The actions cell: the disable button for
                             // system entries comes first, then the copy
                             // icon; the review badge goes at the end.
@@ -332,7 +331,7 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
 fn recommendation_label(ui: &mut egui::Ui, finding: &Finding) {
     let (text, color) = match finding.recommendation() {
         Recommendation::Safe => ("Seguro", egui::Color32::from_rgb(0x00, 0x78, 0x00)),
-        Recommendation::Review => ("Revisar", REVIEW_YELLOW),
+        Recommendation::Review => ("Revisar", theme::REVIEW_YELLOW),
         Recommendation::Keep => ("Conservar", DANGER),
     };
     ui.label(egui::RichText::new(text).strong().color(color))
@@ -400,7 +399,7 @@ const REVIEW_EXPLANATION: &str = "La carpeta supera 2 GB. Se lista para que tú 
 fn review_badge(ui: &mut egui::Ui) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
     response.on_hover_text(REVIEW_EXPLANATION.to_string());
-    ui.painter().rect_filled(rect, 2.0, REVIEW_YELLOW);
+    ui.painter().rect_filled(rect, 2.0, theme::REVIEW_YELLOW);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -466,73 +465,6 @@ fn copy_button98(ui: &mut egui::Ui, path: &str) -> bool {
     } else {
         false
     }
-}
-
-/// One fixed-width, left-aligned table cell of one row height.
-fn cell(ui: &mut egui::Ui, width: f32, height: f32, content: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            // egui advances the cursor by the content size, not by the
-            // requested width; pin the cell to its full width so every
-            // column starts exactly where the header does.
-            ui.set_min_width(width);
-            ui.set_min_height(height);
-            content(ui);
-        },
-    );
-}
-
-/// Height of the table header band.
-const HEADER_H: f32 = 22.0;
-
-/// One header cell. `sort` makes it clickable and, when the column
-/// is the active sort, shows the direction arrow. Returns true when
-/// clicked.
-fn header_cell(
-    ui: &mut egui::Ui,
-    width: f32,
-    text: &str,
-    sort: Option<(SortKey, Option<bool>)>,
-) -> bool {
-    let mut clicked = false;
-    cell(ui, width, HEADER_H, |ui| {
-        ui.label(
-            egui::RichText::new(text)
-                .strong()
-                .color(egui::Color32::WHITE),
-        );
-        // The direction marker is a hand-painted triangle, not a
-        // glyph: the default font renders ▲/▼ as an empty box.
-        if let Some((_, Some(desc))) = sort {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, HEADER_H), egui::Sense::hover());
-            let c = rect.center();
-            let tip = if desc { c.y - 2.0 } else { c.y + 2.0 };
-            let base = if desc { c.y + 2.0 } else { c.y - 2.0 };
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(c.x, tip),
-                    egui::pos2(c.x - 4.0, base),
-                    egui::pos2(c.x + 4.0, base),
-                ],
-                egui::Color32::WHITE,
-                egui::Stroke::NONE,
-            ));
-        }
-        if let Some((key, _)) = sort {
-            let response = ui.interact(
-                ui.max_rect(),
-                egui::Id::new(("sort-header", key)),
-                egui::Sense::click(),
-            );
-            clicked = response.clicked();
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-        }
-    });
-    clicked
 }
 
 /// Explains what the recommended selection moves and how much remains in

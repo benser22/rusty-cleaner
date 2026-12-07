@@ -3,6 +3,7 @@
 //! state and HTML export).
 
 pub mod about;
+pub mod analysis;
 pub mod apps;
 pub mod confirm;
 pub mod scan;
@@ -33,6 +34,7 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (tab, label) in [
                     (Tab::Scan, "Escáner"),
+                    (Tab::Analyze, "Análisis"),
                     (Tab::Apps, "Apps"),
                     (Tab::Whitelist, "Whitelist"),
                 ] {
@@ -53,6 +55,7 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                         app.tab = tab;
                         app.status = match tab {
                             Tab::Scan => "Solo lectura: escanear no modifica nada.".into(),
+                            Tab::Analyze => "Solo lectura: el análisis no modifica nada.".into(),
                             Tab::Apps => "Solo lectura: el inventario no modifica nada.".into(),
                             Tab::Whitelist => {
                                 "Estas rutas nunca se sugerirán ni se limpiarán.".into()
@@ -120,6 +123,7 @@ pub fn results(app: &mut App, ctx: &egui::Context) {
                 }),
         )
         .show(ctx, |ui| match app.tab {
+            Tab::Analyze => analysis::list(app, ui),
             Tab::Whitelist => whitelist::list(app, ui),
             Tab::Apps => {
                 apps::list(app, ui);
@@ -181,6 +185,7 @@ fn status_row(app: &mut App, ui: &mut egui::Ui) {
         let has_results = match app.tab {
             Tab::Whitelist | Tab::Apps => false,
             Tab::Scan => !app.findings.is_empty(),
+            Tab::Analyze => !app.analysis.is_empty(),
         };
         if has_results
             && !app.busy

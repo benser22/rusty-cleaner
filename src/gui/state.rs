@@ -71,6 +71,18 @@ pub enum Msg {
     },
     /// The UAC relaunch failed or was cancelled: nothing happened.
     ElevateFailed { error: String },
+    /// The disk analysis finished.
+    Analysis {
+        findings: Vec<Finding>,
+        error: Option<String>,
+    },
+    /// Selected analysis items were moved to the Recycle Bin.
+    AnalysisClean {
+        moved: usize,
+        bytes: u64,
+        moved_paths: Vec<String>,
+        errors: Vec<String>,
+    },
 }
 
 /// What the confirm dialog will actually do.
@@ -87,8 +99,27 @@ pub enum ConfirmKind {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
     Scan,
+    /// Disk analysis: large and old files, read-only listing.
+    Analyze,
     Whitelist,
     Apps,
+}
+
+/// Column the Apps table is sorted by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppsSort {
+    Name,
+    Version,
+    Running,
+}
+
+/// Column the analysis table is sorted by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnalysisSort {
+    Tag,
+    Size,
+    Modified,
+    Path,
 }
 
 /// Column the findings table is sorted by; `None` keeps scan order.
@@ -116,6 +147,17 @@ pub struct App {
     // Whitelist
     pub whitelist_paths: Vec<String>,
     pub whitelist_input: String,
+
+    // Disk analysis results (Analyze tab)
+    pub analysis: Vec<Finding>,
+    pub analysis_checked: Vec<bool>,
+    /// Thresholds for the analysis, chosen in the tab bar.
+    pub analysis_limits: crate::engine::analysis::AnalysisLimits,
+    pub analysis_sort: Option<AnalysisSort>,
+    pub analysis_sort_desc: bool,
+    pub apps_sort: Option<AppsSort>,
+    pub apps_sort_desc: bool,
+    pub analysis_confirm_open: bool,
 
     // Local decision history and what it suggests this scan
     pub history: DecisionHistory,
@@ -222,6 +264,14 @@ impl App {
             categories,
             whitelist_paths,
             whitelist_input: String::new(),
+            analysis: Vec::new(),
+            analysis_checked: Vec::new(),
+            analysis_limits: Default::default(),
+            analysis_sort: None,
+            analysis_sort_desc: false,
+            apps_sort: None,
+            apps_sort_desc: false,
+            analysis_confirm_open: false,
             history,
             decided_paths: HashSet::new(),
             wl_suggestions: Vec::new(),
@@ -294,6 +344,78 @@ impl App {
             self.sort_desc = false;
         }
         self.rebuild_order();
+    }
+
+    /// Flips or sets the Apps table sort.
+    pub fn toggle_apps_sort(&mut self, key: AppsSort) {
+        if self.apps_sort == Some(key) {
+            self.apps_sort_desc = !self.apps_sort_desc;
+        } else {
+            self.apps_sort = Some(key);
+            self.apps_sort_desc = false;
+        }
+    }
+
+    /// The inventory in display order (stable, sorted when active).
+    pub fn sorted_apps(&self) -> Vec<&crate::domain::app::InstalledApp> {
+        let mut apps: Vec<&crate::domain::app::InstalledApp> = self
+            .inventory
+            .as_ref()
+            .map(|inv| inv.apps.iter().collect())
+            .unwrap_or_default();
+        if let Some(key) = self.apps_sort {
+            let desc = self.apps_sort_desc;
+            apps.sort_by(|a, b| {
+                let ord = match key {
+                    AppsSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    AppsSort::Version => a
+                        .version
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.version.as_deref().unwrap_or("")),
+                    AppsSort::Running => a.running.cmp(&b.running),
+                };
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+        }
+        apps
+    }
+
+    /// Flips or sets the analysis table sort.
+    pub fn toggle_analysis_sort(&mut self, key: AnalysisSort) {
+        if self.analysis_sort == Some(key) {
+            self.analysis_sort_desc = !self.analysis_sort_desc;
+        } else {
+            self.analysis_sort = Some(key);
+            self.analysis_sort_desc = false;
+        }
+    }
+
+    /// Indices of the analysis items in display order.
+    pub fn analysis_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.analysis.len()).collect();
+        if let Some(key) = self.analysis_sort {
+            let desc = self.analysis_sort_desc;
+            order.sort_by(|&a, &b| {
+                let (x, y) = (&self.analysis[a], &self.analysis[b]);
+                let ord = match key {
+                    AnalysisSort::Tag => x.review.cmp(&y.review),
+                    AnalysisSort::Size => x.size_bytes.cmp(&y.size_bytes),
+                    AnalysisSort::Modified => x.modified.cmp(&y.modified),
+                    AnalysisSort::Path => x.path.to_lowercase().cmp(&y.path.to_lowercase()),
+                };
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+        }
+        order
     }
 
     /// Recomputes the row order for the active sort; with no sort,
@@ -487,6 +609,109 @@ impl App {
             }
             inventory.apps.sort_by_key(|a| a.name.to_lowercase());
             let _ = tx.send(Msg::Apps { inventory });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// Analyzes the user profile for large and old files, in a
+    /// worker thread. Read-only: nothing is touched.
+    pub fn start_analysis(&mut self, ctx: &egui::Context) {
+        self.busy = true;
+        self.status = "Analizando la carpeta de usuario (solo lectura)…".into();
+        let limits = self.analysis_limits;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = (|| -> Result<Vec<Finding>, String> {
+                let profile = std::env::var("USERPROFILE")
+                    .map(std::path::PathBuf::from)
+                    .map_err(|_| "variable de entorno USERPROFILE no disponible".to_string())?;
+                let blocked = whitelist::default_path()
+                    .map(|path| whitelist::load_from(&path))
+                    .unwrap_or_default();
+                let mut findings = crate::engine::analysis::analyze(
+                    &[profile],
+                    std::time::SystemTime::now(),
+                    &limits,
+                );
+                findings.retain(|finding| !safety::is_excluded(&finding.path, &blocked));
+                Ok(findings)
+            })();
+            let msg = match outcome {
+                Ok(findings) => Msg::Analysis {
+                    findings,
+                    error: None,
+                },
+                Err(error) => Msg::Analysis {
+                    findings: Vec::new(),
+                    error: Some(error),
+                },
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// Sends selected analysis items to the Recycle Bin, in a worker
+    /// thread, with the same reversible flow as the scan cleaning.
+    pub fn start_analysis_clean(&mut self, ctx: &egui::Context) {
+        let items: Vec<Finding> = self
+            .analysis
+            .iter()
+            .zip(&self.analysis_checked)
+            .filter(|(_, checked)| **checked)
+            .map(|(finding, _)| finding.clone())
+            .collect();
+        self.confirm_open = false;
+        self.busy = true;
+        self.status = format!("Moviendo {} elemento(s) a la Papelera…", items.len());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = (|| -> Result<_, String> {
+                let roots = env::profile_roots(&env::system_vars()).map_err(|e| e.to_string())?;
+                let whitelisted = whitelist::default_path()
+                    .map(|path| whitelist::load_from(&path))
+                    .unwrap_or_default();
+                let (valid, rejected) =
+                    crate::engine::cleaner::revalidate(&items, &roots, &whitelisted);
+                let (moved_paths, bytes, move_errors) = crate::engine::cleaner::move_to_trash(
+                    &valid,
+                    &crate::ports::trash::SystemTrash,
+                );
+                let mut errors: Vec<String> = move_errors
+                    .into_iter()
+                    .map(|r| format!("{}: {}", r.path, r.error.clone().unwrap_or_default()))
+                    .collect();
+                errors.extend(rejected.into_iter().map(|r| {
+                    format!(
+                        "omitido: {} ({})",
+                        r.path,
+                        r.error.clone().unwrap_or_default()
+                    )
+                }));
+                if !moved_paths.is_empty() {
+                    crate::engine::restore_clean::record("análisis de disco", &moved_paths);
+                }
+                Ok((moved_paths, bytes, errors))
+            })();
+            let msg = match outcome {
+                Ok((moved_paths, bytes, errors)) => Msg::AnalysisClean {
+                    moved: moved_paths.len(),
+                    bytes,
+                    moved_paths,
+                    errors,
+                },
+                Err(error) => Msg::AnalysisClean {
+                    moved: 0,
+                    bytes: 0,
+                    moved_paths: Vec::new(),
+                    errors: vec![error],
+                },
+            };
+            let _ = tx.send(msg);
             ctx.request_repaint();
         });
         self.receiver = Some(rx);
@@ -857,7 +1082,9 @@ impl App {
                     | Msg::ElevateFailed { .. }
                     | Msg::RestoreCleanDone { .. }
                     | Msg::EmptyDone { .. }
-                    | Msg::BinStatus { .. }),
+                    | Msg::BinStatus { .. }
+                    | Msg::Analysis { .. }
+                    | Msg::AnalysisClean { .. }),
                 ) => {
                     terminal = Some(msg);
                     break;
@@ -1031,6 +1258,64 @@ impl App {
                 self.clean_restorable = Some(clean_restorable);
                 self.disable_pending = Some(disable_pending);
                 self.elevated = elevated;
+            }
+            Some(Msg::Analysis { findings, error }) => {
+                self.busy = false;
+                self.progress = None;
+                self.receiver = None;
+                match error {
+                    None => {
+                        self.analysis = findings;
+                        self.analysis_checked = vec![false; self.analysis.len()];
+                        let bytes: u64 = self.analysis.iter().map(|f| f.size_bytes).sum();
+                        self.status = if self.analysis.is_empty() {
+                            "Análisis: nada grande ni viejo en la carpeta de usuario. Solo lectura."
+                                .into()
+                        } else {
+                            format!(
+                                "Análisis: {} elemento(s), {}. Solo lectura: nada se marca solo.",
+                                self.analysis.len(),
+                                crate::util::human(bytes)
+                            )
+                        };
+                    }
+                    Some(error) => {
+                        self.analysis.clear();
+                        self.analysis_checked.clear();
+                        self.warnings = vec![error];
+                        self.errors_open = true;
+                        self.status = "El análisis terminó con avisos.".into();
+                    }
+                }
+            }
+            Some(Msg::AnalysisClean {
+                moved,
+                bytes,
+                moved_paths,
+                errors,
+            }) => {
+                for path in &moved_paths {
+                    self.record_decision(path, Decision::Clean);
+                }
+                self.busy = false;
+                self.receiver = None;
+                self.bin_status_read = false;
+                self.analysis
+                    .retain(|finding| !moved_paths.contains(&finding.path));
+                self.analysis_checked = vec![false; self.analysis.len()];
+                if errors.is_empty() {
+                    self.status = format!(
+                        "Listo: {moved} elemento(s) movidos a la Papelera ({}).",
+                        crate::util::human(bytes)
+                    );
+                } else {
+                    self.warnings = errors.clone();
+                    self.errors_open = true;
+                    self.status = format!(
+                        "Listo con avisos: {moved} movido(s), {} error(es).",
+                        errors.len()
+                    );
+                }
             }
             Some(Msg::ElevateFailed { error }) => {
                 self.busy = false;

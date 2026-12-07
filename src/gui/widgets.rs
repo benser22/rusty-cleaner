@@ -286,6 +286,88 @@ pub fn progress_bar98(ui: &mut egui::Ui, width: f32, height: f32, fraction: Opti
 }
 
 /// Informative text without a box, for empty states.
+/// Height of every table header band.
+pub const HEADER_H: f32 = 22.0;
+
+/// Dark gray of the header band, with white text over it.
+pub const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x60, 0x60, 0x60);
+
+/// One fixed-width, left-aligned table cell of one row height.
+pub fn table_cell(ui: &mut egui::Ui, width: f32, height: f32, content: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            // egui advances the cursor by the content size, not by the
+            // requested width; pin the cell to its full width so every
+            // column starts exactly where the header does.
+            ui.set_min_width(width);
+            ui.set_min_height(height);
+            content(ui);
+        },
+    );
+}
+
+/// One header cell. `clickable` makes it respond; `arrow` shows the
+/// hand-painted direction triangle (`Some(true)` = descending).
+/// Returns true when clicked. The whole cell, text included, is the
+/// click target.
+pub fn table_header_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    text: &str,
+    clickable: bool,
+    arrow: Option<bool>,
+) -> bool {
+    // The cell origin must be captured before painting: afterwards
+    // the cursor has already advanced past the text.
+    let origin = ui.cursor().left_top();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, HEADER_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_min_height(HEADER_H);
+            ui.label(
+                egui::RichText::new(text)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            );
+            if let Some(desc) = arrow {
+                // The direction marker is a hand-painted triangle, not
+                // a glyph: the default font renders ▲/▼ as an empty
+                // box.
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(9.0, HEADER_H), egui::Sense::hover());
+                let c = rect.center();
+                let tip = if desc { c.y - 2.0 } else { c.y + 2.0 };
+                let base = if desc { c.y + 2.0 } else { c.y - 2.0 };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(c.x, tip),
+                        egui::pos2(c.x - 4.0, base),
+                        egui::pos2(c.x + 4.0, base),
+                    ],
+                    egui::Color32::WHITE,
+                    egui::Stroke::NONE,
+                ));
+            }
+        },
+    );
+    if !clickable {
+        return false;
+    }
+    let response = ui.interact(
+        egui::Rect::from_min_size(origin, egui::vec2(width, HEADER_H)),
+        ui.id().with(("header-click", text)),
+        egui::Sense::click(),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
+}
+
 pub fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);
     ui.label(egui::RichText::new(text).color(TEXT));
