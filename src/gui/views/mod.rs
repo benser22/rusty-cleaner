@@ -53,9 +53,7 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                         app.tab = tab;
                         app.status = match tab {
                             Tab::Scan => "Solo lectura: escanear no modifica nada.".into(),
-                            Tab::Apps => {
-                                "Solo lectura: el inventario no modifica nada.".into()
-                            }
+                            Tab::Apps => "Solo lectura: el inventario no modifica nada.".into(),
                             Tab::Whitelist => {
                                 "Estas rutas nunca se sugerirán ni se limpiarán.".into()
                             }

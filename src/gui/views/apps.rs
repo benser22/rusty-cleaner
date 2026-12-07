@@ -83,8 +83,16 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
                         ui.end_row();
                         for entry in &inventory.apps {
                             cell(ui, NAME_W, label(&entry.name));
-                            cell(ui, VERSION_W, label(entry.version.as_deref().unwrap_or("-")));
-                            cell(ui, RUNNING_W, label(if entry.running { "sí" } else { "no" }));
+                            cell(
+                                ui,
+                                VERSION_W,
+                                label(entry.version.as_deref().unwrap_or("-")),
+                            );
+                            cell(
+                                ui,
+                                RUNNING_W,
+                                label(if entry.running { "sí" } else { "no" }),
+                            );
                             cell(ui, SOURCES_W, label(&sources_text(entry)));
                             cell(ui, path_w, label(&path_text(entry)));
                             ui.end_row();
@@ -105,7 +113,11 @@ fn cell(ui: &mut egui::Ui, width: f32, label: egui::Label) {
 
 /// One bold header cell, like the table headers of the scan view.
 fn header(ui: &mut egui::Ui, text: &str, width: f32) {
-    cell(ui, width, egui::Label::new(egui::RichText::new(text).strong()));
+    cell(
+        ui,
+        width,
+        egui::Label::new(egui::RichText::new(text).strong()),
+    );
 }
 
 fn sources_text(app: &InstalledApp) -> String {
