@@ -468,13 +468,30 @@ impl App {
         self.confirm_open = false;
         self.pending_disable = None;
         self.busy = true;
-        self.status = "Deshabilitando la entrada del sistema…".into();
+        self.status = if self.elevated {
+            "Creando punto de restauración y deshabilitando la entrada…"
+        } else {
+            "Deshabilitando la entrada del sistema…"
+        }
+        .into();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let manifest = system_actions::default_path();
             let (moved, errors, needs_admin) = match manifest {
                 Ok(path) => {
+                    // Safety net before touching the system: one
+                    // restore point, so even a bad .reg replay can be
+                    // rolled back. A failure is a warning, not a
+                    // blocker: the .reg backups still exist.
+                    let mut warnings: Vec<String> = Vec::new();
+                    if crate::ports::elevation::is_elevated() {
+                        if let Err(error) = crate::ports::restore_point::create(
+                            "rusty-cleaner: antes de deshabilitar entradas",
+                        ) {
+                            warnings.push(error);
+                        }
+                    }
                     let (done, failed) =
                         disable::disable_all(std::slice::from_ref(&finding), &path);
                     let needs_admin = failed
@@ -482,11 +499,11 @@ impl App {
                         .any(|outcome| outcome.error.as_deref().is_some_and(is_access_denied));
                     (
                         done.into_iter().map(|outcome| outcome.target).collect(),
-                        failed
+                        warnings
                             .into_iter()
-                            .map(|outcome| {
+                            .chain(failed.into_iter().map(|outcome| {
                                 format!("{}: {}", outcome.target, outcome.error.unwrap_or_default())
-                            })
+                            }))
                             .collect(),
                         needs_admin,
                     )

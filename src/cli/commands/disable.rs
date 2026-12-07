@@ -60,6 +60,15 @@ pub fn run(from: &Path) -> i32 {
         return 0;
     }
 
+    // Safety net before touching the system: one restore point, so
+    // even a bad .reg replay can be rolled back.
+    if crate::ports::elevation::is_elevated() {
+        match crate::ports::restore_point::create("rusty-cleaner: antes de deshabilitar entradas") {
+            Ok(()) => println!("Punto de restauración creado."),
+            Err(error) => eprintln!("aviso: {error}"),
+        }
+    }
+
     let (done, failed) = disable::disable_all(&chosen, &manifest);
     for outcome in &done {
         let backup = outcome

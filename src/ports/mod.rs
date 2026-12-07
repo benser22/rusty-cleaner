@@ -7,6 +7,7 @@ pub mod packages;
 pub mod processes;
 pub mod recycle;
 pub mod registry;
+pub mod restore_point;
 pub mod shell_notify;
 pub mod sysproc;
 pub mod trash;

@@ -45,6 +45,10 @@ fn disable_dialog(app: &mut App, ctx: &egui::Context) {
             ui.label(
                 "Se deshabilitará la entrada del sistema. Antes se crea un backup: archivo .reg, copia en la carpeta de backups o estado previo del servicio. La acción queda en el manifiesto y «Restaurar último» la deshace.",
             );
+            ui.add_space(6.0);
+            ui.label(
+                "Si estás en modo administrador también se crea un punto de restauración de Windows antes de tocar nada.",
+            );
             ui.add_space(8.0);
             if let Some(finding) = &finding {
                 theme::sunken(ui, SUNKEN_BG, false, |ui| {
