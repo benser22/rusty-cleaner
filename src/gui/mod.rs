@@ -4,6 +4,7 @@
 //! Split: `theme` (colors and styles), `widgets` (hand-painted
 //! controls), `state` (state, threads and channels) and `views` (screens).
 
+pub mod animation;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -143,8 +144,10 @@ impl eframe::App for App {
             Tab::Scan => views::scan::toolbar(self, ctx),
             Tab::Whitelist => views::whitelist::bar(self, ctx),
         }
-        views::results(self, ctx);
+        // Panels first, CentralPanel last: otherwise the status bar
+        // overlaps the bottom of the snake canvas and it looks cut.
         views::status_bar(self, ctx);
+        views::results(self, ctx);
         views::warnings_dialog(self, ctx);
         views::confirm::dialog(self, ctx);
         views::about::dialog(self, ctx);

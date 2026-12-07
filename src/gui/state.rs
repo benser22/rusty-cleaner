@@ -10,6 +10,7 @@ use crate::domain::finding::Finding;
 use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
 use crate::engine::{cleaner, discovery, inventory, leftovers, safety, scanner};
+use crate::gui::animation::SnakeScene;
 use crate::ports::{env, trash::SystemTrash};
 use crate::storage::whitelist;
 use crate::util;
@@ -50,6 +51,8 @@ pub enum SortKey {
 pub struct App {
     /// Window icon as a texture, shown in the retro title bar.
     pub icon_texture: egui::TextureHandle,
+    /// Self-running snake shown while a scan has no rows yet.
+    pub snake: SnakeScene,
     pub tab: Tab,
     pub busy: bool,
     pub status: String,
@@ -120,6 +123,7 @@ impl App {
 
         Self {
             icon_texture,
+            snake: SnakeScene::default(),
             tab: Tab::Scan,
             busy: false,
             status: "Solo lectura: escanear no modifica nada.".into(),

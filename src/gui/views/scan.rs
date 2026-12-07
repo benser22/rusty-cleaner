@@ -59,9 +59,9 @@ pub fn toolbar(app: &mut App, ctx: &egui::Context) {
 
 pub fn findings(app: &mut App, ui: &mut egui::Ui) {
     if app.busy && app.findings.is_empty() {
-        // Scanning: the retro screensaver carries the wait (the live
-        // counter and bar live in the status bar below).
-        widgets::flying_windows98(ui);
+        // Scanning: the snake carries the wait inside the results
+        // area, leaving the toolbar and the status bar in place.
+        app.snake.show(ui);
         return;
     }
     if app.findings.is_empty() {
