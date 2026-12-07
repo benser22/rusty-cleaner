@@ -22,6 +22,9 @@ pub fn bar(app: &mut App, ctx: &egui::Context) {
                     if widgets::button98(ui, "Actualizar", egui::vec2(90.0, 24.0), true) {
                         app.start_apps(ctx);
                     }
+                    if widgets::button98(ui, "Restaurar último", egui::vec2(120.0, 24.0), true) {
+                        app.start_restore(ctx);
+                    }
                     ui.separator();
                     let mut only = app.apps_running_only;
                     if ui.checkbox(&mut only, "Solo en uso").changed() {

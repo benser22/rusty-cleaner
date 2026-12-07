@@ -4,10 +4,10 @@
 use eframe::egui;
 
 use crate::domain::assessment::Recommendation;
-use crate::domain::finding::Finding;
+use crate::domain::finding::{Finding, Kind};
 use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
-use crate::gui::state::{App, SortKey};
+use crate::gui::state::{App, ConfirmKind, SortKey};
 use crate::gui::theme::{self, DANGER, SUNKEN_BG, TEXT};
 
 use crate::gui::widgets;
@@ -197,10 +197,21 @@ pub fn findings(app: &mut App, ui: &mut egui::Ui) {
                     let row_ui = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         cell(ui, CHECK_W, ROW_H, |ui| {
-                            ui.add_enabled(
-                                selectable,
-                                egui::Checkbox::new(&mut app.checked[i], ""),
-                            );
+                            if finding.kind == Kind::Registry {
+                                // System entries are not trash: their
+                                // reversible disable needs its own
+                                // confirm, so they show an action button.
+                                if widgets::button98(ui, "off", egui::vec2(24.0, 16.0), !app.busy) {
+                                    app.confirm_kind = ConfirmKind::Disable;
+                                    app.pending_disable = Some(i);
+                                    app.confirm_open = true;
+                                }
+                            } else {
+                                ui.add_enabled(
+                                    selectable,
+                                    egui::Checkbox::new(&mut app.checked[i], ""),
+                                );
+                            }
                         });
                         cell(ui, RECOMMENDATION_W, ROW_H, |ui| {
                             recommendation_label(ui, finding);

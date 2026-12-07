@@ -9,11 +9,18 @@ use crate::domain::assessment::Recommendation;
 use crate::domain::finding::Finding;
 use crate::domain::report::ReportSummary;
 use crate::domain::rule::Category;
-use crate::engine::{cleaner, discovery, inventory, leftovers, safety, scanner};
+use crate::engine::{cleaner, disable, discovery, inventory, leftovers, safety, scanner};
 use crate::gui::animation::SnakeScene;
 use crate::ports::{env, trash::SystemTrash};
-use crate::storage::whitelist;
+use crate::storage::{system_actions, whitelist};
 use crate::util;
+
+/// True when an OS error looks like missing elevation.
+pub fn is_access_denied(error: &str) -> bool {
+    error.to_lowercase().contains("denied")
+        || error.contains("acceso denegado")
+        || error.contains("Acceso denegado")
+}
 
 /// A message a worker thread delivers to the paint thread.
 pub enum Msg {
@@ -32,6 +39,26 @@ pub enum Msg {
     Progress { done: usize, total: usize },
     /// The app inventory of the Apps tab, collected read-only.
     Apps { inventory: inventory::Inventory },
+    /// System entries disabled with their report of backups.
+    DisableDone {
+        moved: Vec<String>,
+        errors: Vec<String>,
+        needs_admin: bool,
+    },
+    /// The last disable batch restored, best effort.
+    RestoreDone {
+        restored: Vec<String>,
+        errors: Vec<String>,
+    },
+}
+
+/// What the confirm dialog will actually do.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ConfirmKind {
+    /// Move the selected findings to the trash.
+    Clean,
+    /// Disable one system entry reversibly.
+    Disable,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,6 +110,10 @@ pub struct App {
     /// shown at that row. Rebuilt whenever findings or sort change.
     pub order: Vec<usize>,
     pub confirm_open: bool,
+    /// Which action the confirm dialog will run.
+    pub confirm_kind: ConfirmKind,
+    /// The finding the Disable confirm targets.
+    pub pending_disable: Option<usize>,
     pub about_open: bool,
     /// App inventory of the Apps tab; `None` until first read.
     pub inventory: Option<inventory::Inventory>,
@@ -146,6 +177,8 @@ impl App {
             sort_desc: false,
             order: Vec::new(),
             confirm_open: false,
+            confirm_kind: ConfirmKind::Clean,
+            pending_disable: None,
             about_open: false,
             inventory: None,
             apps_running_only: false,
@@ -368,6 +401,97 @@ impl App {
         self.receiver = Some(rx);
     }
 
+    /// Disables one system entry reversibly, in a worker thread.
+    pub fn start_disable(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(finding) = self.findings.get(index).cloned() else {
+            return;
+        };
+        self.confirm_open = false;
+        self.pending_disable = None;
+        self.busy = true;
+        self.status = "Deshabilitando la entrada del sistema…".into();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let manifest = system_actions::default_path();
+            let (moved, errors, needs_admin) = match manifest {
+                Ok(path) => {
+                    let (done, failed) =
+                        disable::disable_all(std::slice::from_ref(&finding), &path);
+                    let needs_admin = failed.iter().any(|outcome| {
+                        outcome
+                            .error
+                            .as_deref()
+                            .is_some_and(is_access_denied)
+                    });
+                    (
+                        done.into_iter().map(|outcome| outcome.target).collect(),
+                        failed
+                            .into_iter()
+                            .map(|outcome| {
+                                format!("{}: {}", outcome.target, outcome.error.unwrap_or_default())
+                            })
+                            .collect(),
+                        needs_admin,
+                    )
+                }
+                Err(error) => (
+                    Vec::new(),
+                    vec![format!(
+                        "{}: no se pudo resolver el manifiesto: {error}",
+                        finding.path
+                    )],
+                    false,
+                ),
+            };
+            let _ = tx.send(Msg::DisableDone {
+                moved,
+                errors,
+                needs_admin,
+            });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// Restores the last disable batch, in a worker thread.
+    pub fn start_restore(&mut self, ctx: &egui::Context) {
+        self.busy = true;
+        self.status = "Restaurando la última deshabilitación…".into();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (restored, errors) = match system_actions::default_path() {
+                Ok(path) => match disable::restore_last(&path) {
+                    Ok(outcomes) => {
+                        let restored: Vec<String> = outcomes
+                            .iter()
+                            .filter(|outcome| outcome.error.is_none())
+                            .map(|outcome| outcome.target.clone())
+                            .collect();
+                        let errors: Vec<String> = outcomes
+                            .into_iter()
+                            .filter_map(|outcome| {
+                                outcome
+                                    .error
+                                    .map(|error| format!("{}: {error}", outcome.target))
+                            })
+                            .collect();
+                        (restored, errors)
+                    }
+                    Err(error) => (Vec::new(), vec![error]),
+                },
+                Err(error) => (
+                    Vec::new(),
+                    vec![format!("no se pudo resolver el manifiesto: {error}")],
+                ),
+            };
+            let _ = tx.send(Msg::RestoreDone { restored, errors });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
     pub fn start_clean(&mut self, ctx: &egui::Context, indices: Vec<usize>) {
         let items: Vec<Finding> = indices
             .iter()
@@ -460,7 +584,13 @@ impl App {
                     self.progress = Some((done, total));
                     self.status = format!("Moviendo {done}/{total} elemento(s) a la Papelera…");
                 }
-                Ok(msg @ (Msg::Scan { .. } | Msg::Clean { .. } | Msg::Apps { .. })) => {
+                Ok(
+                    msg @ (Msg::Scan { .. }
+                    | Msg::Clean { .. }
+                    | Msg::Apps { .. }
+                    | Msg::DisableDone { .. }
+                    | Msg::RestoreDone { .. }),
+                ) => {
                     terminal = Some(msg);
                     break;
                 }
@@ -520,6 +650,57 @@ impl App {
                     self.status = format!(
                         "Listo con avisos: {moved} movido(s), {} error(es).",
                         errors.len()
+                    );
+                }
+            }
+            Some(Msg::DisableDone {
+                moved,
+                errors,
+                needs_admin,
+            }) => {
+                self.busy = false;
+                self.receiver = None;
+                self.findings.retain(|f| !moved.contains(&f.path));
+                self.checked = vec![false; self.findings.len()];
+                self.detail = None;
+                self.rebuild_order();
+                if errors.is_empty() {
+                    self.status = format!(
+                        "Deshabilitado(s): {}. Todo en el manifiesto: «Restaurar último» lo deshace.",
+                        moved.len()
+                    );
+                } else {
+                    let mut all = errors.clone();
+                    if needs_admin {
+                        all.push(
+                            "hay elementos que requieren permisos de administrador; ejecuta de nuevo elevado."
+                                .into(),
+                        );
+                    }
+                    self.warnings = all;
+                    self.errors_open = true;
+                    self.status = format!(
+                        "Deshabilitado(s): {}. {} aviso(s).",
+                        moved.len(),
+                        errors.len()
+                    );
+                }
+            }
+            Some(Msg::RestoreDone { restored, errors }) => {
+                self.busy = false;
+                self.receiver = None;
+                if errors.is_empty() {
+                    self.status = format!(
+                        "Restaurado(s): {}. La entrada vuelve a su sitio.",
+                        restored.len()
+                    );
+                } else {
+                    self.warnings = errors.clone();
+                    self.errors_open = true;
+                    self.status = format!(
+                        "Restaurado(s): {} de {}. Revisa los avisos.",
+                        restored.len(),
+                        restored.len() + errors.len()
                     );
                 }
             }
