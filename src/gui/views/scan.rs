@@ -552,6 +552,9 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
                 n > 0,
                 warn_color,
             ) {
+                // The kind field keeps the last dialog used; reset it
+                // or the empty-trash modal would leak in here.
+                app.confirm_kind = ConfirmKind::Clean;
                 app.confirm_open = true;
             }
             if widgets::button98(ui, "Marcar seguros", egui::vec2(0.0, 24.0), true) {
