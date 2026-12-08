@@ -649,6 +649,11 @@ impl App {
                             inventory,
                             &mut warnings,
                         ));
+                        findings.extend(discovery::game_caches::scan(
+                            &context,
+                            inventory,
+                            &mut warnings,
+                        ));
                     }
                 }
             }
@@ -824,12 +829,18 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let outcome = (|| -> Result<_, String> {
-                let roots = env::profile_roots(&env::system_vars()).map_err(|e| e.to_string())?;
+                let vars = env::system_vars();
+                let roots = env::clean_roots(
+                    &vars,
+                    crate::ports::registry::steam_install_root().as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                let forbidden = crate::engine::safety::blocked_roots(&vars);
                 let whitelisted = whitelist::default_path()
                     .map(|path| whitelist::load_from(&path))
                     .unwrap_or_default();
                 let (valid, rejected) =
-                    crate::engine::cleaner::revalidate(&items, &roots, &whitelisted);
+                    crate::engine::cleaner::revalidate(&items, &roots, &forbidden, &whitelisted);
                 let (moved_paths, bytes, move_errors) = crate::engine::cleaner::move_to_trash(
                     &valid,
                     &crate::ports::trash::SystemTrash,
@@ -1104,11 +1115,18 @@ impl App {
         let from_report = "sesión de la GUI".to_string();
         std::thread::spawn(move || {
             let outcome = (|| -> Result<_, String> {
-                let roots = env::profile_roots(&env::system_vars()).map_err(|e| e.to_string())?;
+                let vars = env::system_vars();
+                let roots = env::clean_roots(
+                    &vars,
+                    crate::ports::registry::steam_install_root().as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                let forbidden = crate::engine::safety::blocked_roots(&vars);
                 let whitelisted = whitelist::default_path()
                     .map(|path| whitelist::load_from(&path))
                     .unwrap_or_default();
-                let (valid, rejected) = cleaner::revalidate(&items, &roots, &whitelisted);
+                let (valid, rejected) =
+                    cleaner::revalidate(&items, &roots, &forbidden, &whitelisted);
                 let errors: Vec<String> = rejected
                     .iter()
                     .map(|r| format!("{}: {}", r.path, r.error.clone().unwrap_or_default()))

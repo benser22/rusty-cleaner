@@ -84,27 +84,15 @@ pub fn validate_location(
     }
 
     let candidate_norm = normalize_path(candidate);
-    let mut matching_root: Option<&PathBuf> = None;
 
-    for root in roots {
-        let root_norm = normalize_path(root);
-        if root_norm.is_empty() {
-            continue;
-        }
-        if candidate_norm == root_norm {
-            return Err("la raíz permitida no es un hallazgo".into());
-        }
-        if is_under_normalized(&candidate_norm, &root_norm) {
-            let better = matching_root
-                .map(|current| normalize_path(current).len() < root_norm.len())
-                .unwrap_or(true);
-            if better {
-                matching_root = Some(root);
-            }
-        }
+    if roots
+        .iter()
+        .any(|root| candidate_norm == normalize_path(root))
+    {
+        return Err("la raíz permitida no es un hallazgo".into());
     }
 
-    let Some(root) = matching_root else {
+    let Some(root) = matching_root(&candidate_norm, roots, false) else {
         return Err("ruta fuera de las ubicaciones permitidas".into());
     };
 
@@ -119,6 +107,61 @@ pub fn validate_location(
     }
 
     check_no_reparse(candidate, root)
+}
+
+/// Validates a clean target: absolute, no ambiguous components, inside one
+/// of the roots and outside the blocked subtrees. Unlike `validate_location`,
+/// the root itself is allowed, because external cache roots are exact folders.
+pub fn validate_clean_target(
+    candidate: &Path,
+    roots: &[PathBuf],
+    forbidden: &[PathBuf],
+) -> Result<(), String> {
+    if !is_absolute_safe(candidate) {
+        return Err("no es una ruta absoluta segura (sin «..», UNC ni comodines)".into());
+    }
+
+    let candidate_norm = normalize_path(candidate);
+    let Some(root) = matching_root(&candidate_norm, roots, true) else {
+        return Err("ruta fuera de las ubicaciones permitidas".into());
+    };
+
+    for bad in forbidden {
+        let bad_norm = normalize_path(bad);
+        if bad_norm.is_empty() {
+            continue;
+        }
+        if candidate_norm == bad_norm || is_under_normalized(&candidate_norm, &bad_norm) {
+            return Err(format!("ruta bloqueada por seguridad: {}", bad.display()));
+        }
+    }
+
+    check_no_reparse(candidate, root)
+}
+
+/// Most specific root containing the normalized candidate.
+fn matching_root<'a>(
+    candidate_norm: &str,
+    roots: &'a [PathBuf],
+    allow_equal: bool,
+) -> Option<&'a PathBuf> {
+    let mut matching: Option<&PathBuf> = None;
+    for root in roots {
+        let root_norm = normalize_path(root);
+        if root_norm.is_empty() {
+            continue;
+        }
+        let inside = (allow_equal && candidate_norm == root_norm)
+            || is_under_normalized(candidate_norm, &root_norm);
+        if inside
+            && matching
+                .map(|current| normalize_path(current).len() < root_norm.len())
+                .unwrap_or(true)
+        {
+            matching = Some(root);
+        }
+    }
+    matching
 }
 
 /// Checks that the path and its ancestors up to the root are not links.
@@ -290,6 +333,26 @@ mod tests {
         let dir = tmp.path().join("AppData").join("discord");
         fs::create_dir_all(&dir).unwrap();
         assert!(validate_location(&dir, &roots(&tmp), &[]).is_ok());
+    }
+
+    #[test]
+    fn clean_target_allows_the_exact_root() {
+        let tmp = TempDir::new().unwrap();
+        assert!(validate_clean_target(tmp.path(), &roots(&tmp), &[]).is_ok());
+    }
+
+    #[test]
+    fn clean_target_rejects_traversal_outside_and_blocked_paths() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("..").join("otro");
+        assert!(validate_clean_target(&outside, &roots(&tmp), &[]).is_err());
+        assert!(validate_clean_target(Path::new(r"C:\Users\otro"), &roots(&tmp), &[]).is_err());
+
+        let blocked = tmp.path().join("Windows");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(
+            validate_clean_target(&blocked, &roots(&tmp), std::slice::from_ref(&blocked)).is_err()
+        );
     }
 
     #[test]

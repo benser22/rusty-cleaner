@@ -254,6 +254,31 @@ fn clean_path(value: &str) -> Option<PathBuf> {
     }
 }
 
+/// Steam install folder from the registry, when present. Read-only.
+pub fn steam_install_root() -> Option<PathBuf> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let keys = [
+        (&hklm, r"SOFTWARE\Valve\Steam", KEY_READ | KEY_WOW64_32KEY),
+        (&hklm, r"SOFTWARE\Valve\Steam", KEY_READ | KEY_WOW64_64KEY),
+        (&hkcu, r"Software\Valve\Steam", KEY_READ),
+    ];
+
+    for (hive, subkey, flags) in keys {
+        let Ok(key) = hive.open_subkey_with_flags(subkey, flags) else {
+            continue;
+        };
+        for name in ["InstallPath", "SteamPath"] {
+            if let Ok(value) = key.get_value::<String, _>(name) {
+                if let Some(path) = clean_path(&value) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// `DisplayIcon` may be `"C:\App\app.exe",0` or a bare executable path.
 fn icon_executable(value: &str) -> Option<PathBuf> {
     let first = value.split(',').next()?.trim().trim_matches('"').trim();

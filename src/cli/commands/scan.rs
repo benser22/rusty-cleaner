@@ -107,6 +107,11 @@ pub fn run(options: Options) {
                 inventory,
                 &mut warnings,
             ));
+            findings.extend(discovery::game_caches::scan(
+                &context,
+                inventory,
+                &mut warnings,
+            ));
         }
         // Fixed system locations: the admin mode only, never
         // autoselected. Without elevation there is nothing to read.

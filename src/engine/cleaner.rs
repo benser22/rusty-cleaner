@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::domain::assessment::Recommendation;
 use crate::domain::cleaning::MoveResult;
 use crate::domain::finding::{Finding, Kind};
-use crate::engine::safety::{inside_roots, is_excluded};
+use crate::engine::safety::{is_excluded, validate_clean_target};
 use crate::ports::trash::TrashOps;
 
 /// Rechecks every finding right before cleaning: existence, kind,
@@ -16,6 +16,7 @@ use crate::ports::trash::TrashOps;
 pub fn revalidate(
     findings: &[Finding],
     roots: &[PathBuf],
+    forbidden: &[PathBuf],
     whitelisted: &[String],
 ) -> (Vec<Finding>, Vec<MoveResult>) {
     let mut valid = Vec::new();
@@ -35,8 +36,8 @@ pub fn revalidate(
             ));
             continue;
         }
-        if !inside_roots(&path, roots) {
-            rejected.push(reject("ruta fuera del perfil del usuario"));
+        if let Err(reason) = validate_clean_target(&path, roots, forbidden) {
+            rejected.push(reject(&reason));
             continue;
         }
         if is_excluded(&finding.path, whitelisted) {
@@ -161,9 +162,30 @@ mod tests {
             finding(Path::new(r"C:\Windows\System32\x"), Kind::Directory), // fuera
         ];
 
-        let (valid, rejected) = revalidate(&findings, &[tmp.path().to_path_buf()], &[]);
+        let (valid, rejected) = revalidate(&findings, &[tmp.path().to_path_buf()], &[], &[]);
         assert_eq!(valid.len(), 1);
         assert_eq!(rejected.len(), 3);
+    }
+
+    #[test]
+    fn revalidate_rejects_parent_components() {
+        let tmp = TempDir::new().unwrap();
+        let secret = tmp.path().join("secret");
+        fs::create_dir(&secret).unwrap();
+        let forged = tmp.path().join("cache").join("..").join("secret");
+
+        let (valid, rejected) = revalidate(
+            &[finding(&forged, Kind::Directory)],
+            &[tmp.path().to_path_buf()],
+            &[],
+            &[],
+        );
+        assert!(valid.is_empty());
+        assert_eq!(rejected.len(), 1);
+        assert!(rejected[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("absoluta segura")));
     }
 
     #[test]
@@ -183,7 +205,7 @@ mod tests {
             crate::domain::assessment::Recommendation::Keep
         );
 
-        let (valid, rejected) = revalidate(&[finding], &[tmp.path().to_path_buf()], &[]);
+        let (valid, rejected) = revalidate(&[finding], &[tmp.path().to_path_buf()], &[], &[]);
         assert!(valid.is_empty());
         assert_eq!(rejected.len(), 1);
         assert!(rejected[0]
@@ -202,6 +224,7 @@ mod tests {
         let (valid, rejected) = revalidate(
             &findings,
             &[tmp.path().to_path_buf()],
+            &[],
             &[dir.display().to_string()],
         );
         assert!(valid.is_empty());
@@ -221,7 +244,7 @@ mod tests {
         fs::create_dir(&b).unwrap();
 
         let findings = vec![finding(&a, Kind::Directory), finding(&b, Kind::Directory)];
-        let (valid, rejected) = revalidate(&findings, &[tmp.path().to_path_buf()], &[]);
+        let (valid, rejected) = revalidate(&findings, &[tmp.path().to_path_buf()], &[], &[]);
         assert!(rejected.is_empty());
 
         let trash = FakeTrash::default();
@@ -305,7 +328,7 @@ mod tests {
 
         // Selection + confirmation: revalidate and move with FakeTrash.
         let roots = vec![tmp.path().to_path_buf()];
-        let (valid, rejected) = revalidate(&findings, &roots, &whitelisted);
+        let (valid, rejected) = revalidate(&findings, &roots, &[], &whitelisted);
         assert_eq!(valid.len(), 2);
         assert!(rejected.is_empty());
 

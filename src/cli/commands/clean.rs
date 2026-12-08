@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::domain::cleaning::{CleanLog, MoveResult};
-use crate::engine::cleaner;
+use crate::engine::{cleaner, safety};
 use crate::ports::env;
 use crate::ports::trash::SystemTrash;
 use crate::presentation::table;
@@ -23,16 +23,21 @@ pub fn run(from: &Path, log_path: Option<PathBuf>) -> i32 {
         }
     };
 
-    let roots = match env::profile_roots(&env::system_vars()) {
+    let vars = env::system_vars();
+    let roots = match env::clean_roots(
+        &vars,
+        crate::ports::registry::steam_install_root().as_deref(),
+    ) {
         Ok(roots) => roots,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
         }
     };
+    let forbidden = safety::blocked_roots(&vars);
 
     let whitelisted = whitelist::load_from(&whitelist::default_path().unwrap_or_default());
-    let (valid, rejected) = cleaner::revalidate(&findings, &roots, &whitelisted);
+    let (valid, rejected) = cleaner::revalidate(&findings, &roots, &forbidden, &whitelisted);
     for result in &rejected {
         eprintln!(
             "omitido: {} ({})",
