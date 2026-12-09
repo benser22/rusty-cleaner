@@ -214,6 +214,264 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+pub struct ProcessesOptions {
+    /// Sort key of the rows.
+    pub sort: crate::domain::resources::ProcessSort,
+    /// Rows to show.
+    pub limit: u16,
+    pub json: bool,
+}
+
+#[derive(Serialize)]
+struct ProcessReport {
+    schema_version: u32,
+    tool: &'static str,
+    generated_at: String,
+    sort: &'static str,
+    processes: Vec<ProcessRow>,
+}
+
+#[derive(Serialize)]
+struct ProcessRow {
+    pid: u32,
+    name: String,
+    working_set_mb: f64,
+    private_mb: Option<f64>,
+    cpu_percent: f64,
+    has_window: bool,
+}
+
+/// One-shot read-only listing (plan section 7.12). CPU needs a short warm-up
+/// so sysinfo has a delta window for `cpu_percent`.
+pub fn run_processes(options: &ProcessesOptions) -> i32 {
+    let mut probe = match WindowsProbe::new() {
+        Ok(probe) => probe,
+        Err(error) => {
+            eprintln!("no se pudo leer el estado del sistema: {error}");
+            return 1;
+        }
+    };
+    // Warm-up refresh so the CPU share covers a real interval.
+    probe.processes().ok();
+    std::thread::sleep(Duration::from_millis(400));
+    let processes = match probe.processes() {
+        Ok(processes) => processes,
+        Err(SystemError::Denied) => {
+            eprintln!("aviso: algunos procesos están protegidos y no se pueden leer. El resto funciona igual.");
+            Vec::new()
+        }
+        Err(error) => {
+            eprintln!("aviso: no se pudo leer los procesos: {error}");
+            return 1;
+        }
+    };
+    let rows = monitor::sorted_processes(&processes, options.sort, options.limit.max(1) as usize);
+    if options.json {
+        let report = ProcessReport {
+            schema_version: 1,
+            tool: "rusty-cleaner",
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            sort: match options.sort {
+                crate::domain::resources::ProcessSort::Memory => "memory",
+                crate::domain::resources::ProcessSort::Cpu => "cpu",
+            },
+            processes: rows
+                .iter()
+                .map(|p| ProcessRow {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    working_set_mb: mb(p.working_set),
+                    private_mb: p.private_bytes.map(mb),
+                    cpu_percent: p.cpu_percent as f64,
+                    has_window: p.has_window,
+                })
+                .collect(),
+        };
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        let key = match options.sort {
+            crate::domain::resources::ProcessSort::Memory => "memoria en uso",
+            crate::domain::resources::ProcessSort::Cpu => "CPU",
+        };
+        println!(
+            "Procesos ({}, {} primeros de {}):",
+            key,
+            rows.len(),
+            processes.len()
+        );
+        println!(
+            "{:>7}  {:<24} {:>10} {:>10} {:>6}  Ruta",
+            "PID", "Nombre", "Memoria MB", "CPU %", "Ventana"
+        );
+        for p in rows {
+            println!(
+                "{:>7}  {:<24} {:>10} {:>10} {:>6}  {}",
+                p.pid,
+                truncate(&p.name, 24),
+                es_number(mb(p.working_set)),
+                es_number(p.cpu_percent as f64),
+                if p.has_window { "sí" } else { "no" },
+                p.exe
+                    .as_ref()
+                    .map(|e| truncate(&e.to_string_lossy(), 40))
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    let _ = std::io::stdout().flush();
+    0
+}
+
+pub struct AdviseOptions {
+    pub json: bool,
+}
+
+pub struct StopOptions {
+    pub target: crate::cli::args::StopTargetArg,
+    pub yes: bool,
+    pub json: bool,
+}
+
+/// Detener WSL2/Docker: the MVP A2 actions (plan section 9). Without
+/// `--yes`, only the plan is printed and nothing changes; with it, the
+/// engine validates against fresh state and runs one operation.
+pub fn run_stop(options: &StopOptions) -> i32 {
+    use crate::cli::args::StopTargetArg;
+    use crate::ports::actions::ExternalControl as _;
+    let control = crate::ports::actions::WindowsControl;
+    let seen = control.context();
+    let confirmed = options.yes;
+    let outcome = match options.target {
+        StopTargetArg::Wsl => crate::engine::actions::stop_wsl(&control, &seen, confirmed),
+        StopTargetArg::Docker => crate::engine::actions::stop_docker(&control, &seen, confirmed),
+    };
+    if options.json {
+        #[derive(serde::Serialize)]
+        struct StopReport {
+            schema_version: u32,
+            tool: &'static str,
+            generated_at: String,
+            action: &'static str,
+            ok: bool,
+            message: String,
+        }
+        let action = match options.target {
+            StopTargetArg::Wsl => "stop_wsl",
+            StopTargetArg::Docker => "stop_docker",
+        };
+        let report = StopReport {
+            schema_version: 1,
+            tool: "rusty-cleaner",
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            action,
+            ok: outcome.ok,
+            message: outcome.message.clone(),
+        };
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        if !confirmed {
+            println!("Plan de la acción (nada cambiado; usa --yes para ejecutar):");
+            match options.target {
+                StopTargetArg::Wsl => {
+                    println!("  Ejecuta «wsl --shutdown».");
+                    println!("  Qué se pierde: las terminales Linux y los procesos en curso.");
+                    println!("  Qué no cambia: tus archivos; WSL2 vuelve al abrir una distro.");
+                }
+                StopTargetArg::Docker => {
+                    println!("  Ejecuta «docker desktop stop».");
+                    println!("  Qué se pierde: los contenedores en ejecución.");
+                    println!("  Qué no cambia: imágenes y volúmenes; Docker vuelve con «docker desktop start».");
+                }
+            }
+            let containers = seen.docker_running_containers.unwrap_or_default();
+            if !containers.is_empty() {
+                println!("  Contenedores en ejecución: {}", containers.join(", "));
+            }
+            println!();
+        }
+        println!("{}", outcome.message);
+    }
+    let _ = std::io::stdout().flush();
+    if outcome.ok {
+        0
+    } else {
+        1
+    }
+}
+
+/// Read-only recommendations (plan section 5.6). One snapshot, the pure
+/// rules of `engine::advice`, the user exclusions and the external context.
+/// It observes, it never acts.
+pub fn run_advise(options: &AdviseOptions) -> i32 {
+    let mut probe = match WindowsProbe::new() {
+        Ok(probe) => probe,
+        Err(error) => {
+            eprintln!("no se pudo leer el estado del sistema: {error}");
+            return 1;
+        }
+    };
+    // Warm-up so the CPU share covers a real interval.
+    let _ = probe.processes();
+    let _ = probe.cpu();
+    std::thread::sleep(Duration::from_millis(800));
+
+    let memory = probe.memory().ok();
+    let cpu = probe.cpu().ok();
+    let processes = probe.processes().unwrap_or_default();
+    let snapshot = monitor::snapshot(0, memory, cpu, processes);
+    let pressure = snapshot.memory.as_ref().and_then(monitor::pressure);
+    let external = crate::ports::system::read_external_context();
+    let exclusions = crate::storage::exclusions::default_path()
+        .map(|path| crate::storage::exclusions::load_from(&path))
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let insights =
+        crate::engine::advice::evaluate(&snapshot, pressure, &exclusions, &external, now);
+
+    if options.json {
+        #[derive(Serialize)]
+        struct AdviseReport {
+            schema_version: u32,
+            tool: &'static str,
+            generated_at: String,
+            insights: Vec<crate::domain::resources::Insight>,
+        }
+        let report = AdviseReport {
+            schema_version: 1,
+            tool: "rusty-cleaner",
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            insights: insights.clone(),
+        };
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else if insights.is_empty() {
+        println!("No hay lecturas suficientes todavía; reintenta en unos segundos.");
+    } else {
+        for insight in &insights {
+            println!("· {}", insight.title);
+            if let Some(action) = &insight.action {
+                println!("  Acción disponible (riesgo {}).", risk_label(action.risk));
+            }
+        }
+    }
+    let _ = std::io::stdout().flush();
+    0
+}
+
+fn risk_label(risk: crate::domain::resources::ActionRisk) -> &'static str {
+    match risk {
+        crate::domain::resources::ActionRisk::A1 => "a1",
+        crate::domain::resources::ActionRisk::A2 => "a2",
+        crate::domain::resources::ActionRisk::A3 => "a3",
+    }
+}
+
+fn mb(bytes: u64) -> f64 {
+    (bytes as f64 / (1u64 << 20) as f64 * 10.0).round() / 10.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

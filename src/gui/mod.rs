@@ -144,6 +144,7 @@ impl eframe::App for App {
         match self.tab {
             Tab::Scan => views::scan::toolbar(self, ctx),
             Tab::Analyze => views::analysis::bar(self, ctx),
+            Tab::Resources => views::resources::bar(self, ctx),
             Tab::Apps => views::apps::bar(self, ctx),
             Tab::Whitelist => views::whitelist::bar(self, ctx),
         }

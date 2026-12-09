@@ -39,6 +39,25 @@ fn main() {
                     },
                 ));
             }
+            rusty_cleaner::cli::args::ResourcesAction::Advise { json } => {
+                std::process::exit(commands::resources::run_advise(
+                    &commands::resources::AdviseOptions { json },
+                ));
+            }
+            rusty_cleaner::cli::args::ResourcesAction::Stop { target, yes, json } => {
+                std::process::exit(commands::resources::run_stop(
+                    &commands::resources::StopOptions { target, yes, json },
+                ));
+            }
+            rusty_cleaner::cli::args::ResourcesAction::Processes { sort, limit, json } => {
+                std::process::exit(commands::resources::run_processes(
+                    &commands::resources::ProcessesOptions {
+                        sort: sort.sort(),
+                        limit,
+                        json,
+                    },
+                ));
+            }
         },
         Some(Command::Whitelist { action }) => {
             std::process::exit(commands::whitelist::run(action));

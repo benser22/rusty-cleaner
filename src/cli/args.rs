@@ -172,9 +172,65 @@ pub enum Command {
     },
 }
 
+/// Service a `resources stop` may target.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[value(rename_all = "kebab-case")]
+pub enum StopTargetArg {
+    /// WSL2 and all its running distros
+    Wsl,
+    /// Docker Desktop engine
+    Docker,
+}
+
+/// Sort key of `resources processes`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[value(rename_all = "kebab-case")]
+pub enum ProcessSortArg {
+    /// Working set, descending (default)
+    Memory,
+    /// CPU share, descending
+    Cpu,
+}
+
+impl ProcessSortArg {
+    pub fn sort(self) -> crate::domain::resources::ProcessSort {
+        match self {
+            ProcessSortArg::Memory => crate::domain::resources::ProcessSort::Memory,
+            ProcessSortArg::Cpu => crate::domain::resources::ProcessSort::Cpu,
+        }
+    }
+}
+
 /// Subcommands of `resources`; every one of them is read-only.
 #[derive(Subcommand, Debug)]
 pub enum ResourcesAction {
+    /// Current recommendations (read-only, never asks for confirmation)
+    Advise {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a service (A2: needs --yes after seeing the plan)
+    Stop {
+        /// Which service
+        #[arg(value_enum, value_name = "SERVICIO")]
+        target: StopTargetArg,
+        /// Confirm the action (without it, only the plan is printed)
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only list of running processes by memory or CPU
+    Processes {
+        /// Sort key
+        #[arg(long, value_enum, default_value_t = ProcessSortArg::Memory, value_name = "ORDEN")]
+        sort: ProcessSortArg,
+        /// Rows to show
+        #[arg(long, default_value_t = 15, value_name = "N")]
+        limit: u16,
+        #[arg(long)]
+        json: bool,
+    },
     /// Snapshot of memory, pressure and top consumers
     Status {
         /// Seconds between samples

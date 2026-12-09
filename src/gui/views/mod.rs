@@ -6,6 +6,7 @@ pub mod about;
 pub mod analysis;
 pub mod apps;
 pub mod confirm;
+pub mod resources;
 pub mod scan;
 pub mod titlebar;
 pub mod whitelist;
@@ -35,6 +36,7 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                 for (tab, label) in [
                     (Tab::Scan, "Escáner"),
                     (Tab::Analyze, "Análisis"),
+                    (Tab::Resources, "Rendimiento"),
                     (Tab::Apps, "Apps"),
                     (Tab::Whitelist, "Whitelist"),
                 ] {
@@ -53,14 +55,25 @@ pub fn tabs(app: &mut App, ctx: &egui::Context) {
                         theme::TEXT,
                     ) {
                         app.tab = tab;
+                        let was_resources = app.tab == Tab::Resources;
                         app.status = match tab {
                             Tab::Scan => "Solo lectura: escanear no modifica nada.".into(),
                             Tab::Analyze => "Solo lectura: el análisis no modifica nada.".into(),
+                            Tab::Resources => {
+                                "Solo lectura: el rendimiento no modifica nada.".into()
+                            }
                             Tab::Apps => "Solo lectura: el inventario no modifica nada.".into(),
                             Tab::Whitelist => {
                                 "Estas rutas nunca se sugerirán ni se limpiarán.".into()
                             }
                         };
+                        // The sampler runs fast while this tab is on
+                        // screen and slows down elsewhere (§5.3).
+                        if tab == Tab::Resources {
+                            app.ensure_resources_sampler();
+                        } else if was_resources {
+                            app.leave_resources();
+                        }
                         if tab == Tab::Apps && app.inventory.is_none() && !app.busy {
                             app.start_apps(ctx);
                         }
@@ -124,6 +137,7 @@ pub fn results(app: &mut App, ctx: &egui::Context) {
         )
         .show(ctx, |ui| match app.tab {
             Tab::Analyze => analysis::list(app, ui),
+            Tab::Resources => resources::list(app, ui),
             Tab::Whitelist => whitelist::list(app, ui),
             Tab::Apps => {
                 apps::list(app, ui);
@@ -183,7 +197,7 @@ fn status_row(app: &mut App, ui: &mut egui::Ui) {
     // text truncates with an ellipsis and shows in full on hover.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let has_results = match app.tab {
-            Tab::Whitelist | Tab::Apps => false,
+            Tab::Whitelist | Tab::Apps | Tab::Resources => false,
             Tab::Scan => !app.findings.is_empty(),
             Tab::Analyze => !app.analysis.is_empty(),
         };

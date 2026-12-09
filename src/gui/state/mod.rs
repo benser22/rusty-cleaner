@@ -1,6 +1,8 @@
 //! Application state, worker threads and result channels.
 //! The GUI never runs business logic on the paint thread.
 
+pub mod resources;
+
 use eframe::egui;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::mpsc::{self, Receiver};
@@ -108,6 +110,8 @@ pub enum Tab {
     Scan,
     /// Disk analysis: large and old files, read-only listing.
     Analyze,
+    /// Rendimiento: live memory/CPU/processes view, read-only.
+    Resources,
     Whitelist,
     Apps,
 }
@@ -259,6 +263,10 @@ pub struct App {
     // trigger an eframe repaint on Windows).
     pub was_minimized: bool,
     pub restore_repaint_until: Option<std::time::Instant>,
+    /// Live state of the Rendimiento tab, shared with its sampler.
+    pub resources: std::sync::Arc<resources::ResourcesShared>,
+    /// One-shot guard: the sampler thread starts on the first visit.
+    pub resources_sampler_started: bool,
 }
 
 impl App {
@@ -347,6 +355,28 @@ impl App {
             was_minimized: false,
             restore_repaint_until: None,
             receiver: None,
+            resources: std::sync::Arc::new(resources::ResourcesShared::new()),
+            resources_sampler_started: false,
+        }
+    }
+
+    /// Starts the Rendimiento sampler on the first visit to the tab.
+    pub fn ensure_resources_sampler(&mut self) {
+        if !self.resources_sampler_started {
+            self.resources_sampler_started = true;
+            resources::start_sampler(&self.resources);
+        }
+        self.resources
+            .active
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Marks the tab as inactive so the sampler slows to 5 s.
+    pub fn leave_resources(&mut self) {
+        if self.resources_sampler_started {
+            self.resources
+                .active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
