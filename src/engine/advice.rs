@@ -94,6 +94,7 @@ pub fn evaluate(
     pressure: Option<Pressure>,
     exclusions: &Exclusions,
     external: &ExternalContext,
+    history: &[crate::domain::resources::TrendSample],
     now_epoch_secs: u64,
 ) -> Vec<Insight> {
     let mut insights = Vec::new();
@@ -113,6 +114,7 @@ pub fn evaluate(
         exclusions,
         &mut insights,
     );
+    possible_leak_rule(&snapshot.processes, history, now_epoch_secs, &mut insights);
     if let Some(cpu) = &snapshot.cpu {
         foreground_starved_rule(&snapshot.processes, cpu, now_epoch_secs, &mut insights);
         windows_scan_rule(&snapshot.processes, cpu, &mut insights);
@@ -618,6 +620,77 @@ fn indexer_rule(processes: &[ProcessFacts], cpu: &CpuFacts, out: &mut Vec<Insigh
     });
 }
 
+/// Possible leak (plan section 5.5): grew more than 20 % and more than
+/// 200 MB over a window of at least 10 minutes, with low CPU, not in the
+/// foreground. Never claims a leak: it shows the curve and suggests
+/// restarting or reporting. Confidence capped at Medium.
+fn possible_leak_rule(
+    processes: &[ProcessFacts],
+    history: &[crate::domain::resources::TrendSample],
+    _now_epoch_secs: u64,
+    out: &mut Vec<Insight>,
+) {
+    use crate::domain::resources::TrendVerdict;
+    let mut candidates: Vec<&ProcessFacts> = processes
+        .iter()
+        .filter(|p| {
+            p.private_bytes.is_some()
+                && !p.is_foreground
+                && p.private_bytes.unwrap_or(0) > 100 << 20
+                && !NEVER_TARGET.contains(&p.name.to_ascii_lowercase().as_str())
+        })
+        .collect();
+    candidates.sort_by_key(|p| std::cmp::Reverse(p.private_bytes));
+    for candidate in candidates.into_iter().take(5) {
+        let trend = crate::engine::monitor::trend(history, candidate.pid);
+        if trend.verdict != TrendVerdict::Rising || trend.window_min < 10 {
+            continue;
+        }
+        if trend.growth_mb < 200.0 || trend.growth_pct < 20.0 {
+            continue;
+        }
+        let avg_cpu: f32 = history
+            .iter()
+            .filter_map(|sample| sample.processes.get(&candidate.pid))
+            .map(|entry| entry.cpu_percent)
+            .sum::<f32>()
+            / history
+                .iter()
+                .filter(|sample| sample.processes.contains_key(&candidate.pid))
+                .count()
+                .max(1) as f32;
+        if avg_cpu >= 5.0 {
+            continue;
+        }
+        out.push(Insight {
+            code: InsightCode::PossibleLeak,
+            confidence: Confidence::Medium,
+            title: format!(
+                "{} ha crecido {} (+{} %) en {} min con CPU baja. Reiniciar la app lo recupera; si vuelve a crecer igual de rápido, repórtalo.",
+                candidate.name.trim_end_matches(".exe"),
+                format!("{:.0} MB", trend.growth_mb).replace('.', ","),
+                format!("{:.0}", trend.growth_pct),
+                trend.window_min
+            ),
+            evidence: json!({
+                "pid": candidate.pid,
+                "name": candidate.name,
+                "slope_mb_per_min": (trend.slope_mb_per_min * 10.0).round() / 10.0,
+                "growth_mb": (trend.growth_mb * 10.0).round() / 10.0,
+                "growth_pct": (trend.growth_pct * 10.0).round() / 10.0,
+                "window_min": trend.window_min,
+                "avg_cpu_percent": (avg_cpu * 10.0).round() / 10.0,
+            }),
+            action: Some(ActionSuggestion {
+                kind: ActionKind::Inspect,
+                risk: ActionRisk::A1,
+            }),
+            priority: 65,
+        });
+        break;
+    }
+}
+
 fn sampling_denied_rule(processes: &[ProcessFacts], out: &mut Vec<Insight>) {
     let denied = processes.iter().filter(|p| p.access_denied).count();
     if denied < 5 {
@@ -724,6 +797,7 @@ mod tests {
             Some(calm_pressure()),
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert_eq!(insights.len(), 1);
@@ -738,11 +812,19 @@ mod tests {
             Some(calm_pressure()),
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert_eq!(insights[0].code, InsightCode::AllClear);
         let empty = snapshot(vec![]);
-        let insights = evaluate(&empty, None, &Exclusions::default(), &no_external(), now());
+        let insights = evaluate(
+            &empty,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now(),
+        );
         assert!(insights.is_empty());
     }
 
@@ -754,11 +836,11 @@ mod tests {
 
         // Too young: suppressed by the age rule.
         let young = snapshot(vec![process(7, "vmmem", 2048, 0.1, 120)]);
-        assert!(evaluate(&young, None, &Exclusions::default(), &external, now()).is_empty());
+        assert!(evaluate(&young, None, &Exclusions::default(), &external, &[], now()).is_empty());
 
         // Meets the condition.
         let idle = snapshot(vec![process(7, "vmmem", 2048, 0.1, 2520)]);
-        let insights = evaluate(&idle, None, &Exclusions::default(), &external, now());
+        let insights = evaluate(&idle, None, &Exclusions::default(), &external, &[], now());
         assert!(insights.iter().any(|i| i.code == InsightCode::WslIdle));
 
         // Containers running: no idle claim.
@@ -766,7 +848,7 @@ mod tests {
             Some(vec![String::from("postgres-dev"), String::from("redis")]);
         let busy = snapshot(vec![process(7, "vmmem", 2048, 0.1, 2520)]);
         assert!(
-            !evaluate(&busy, None, &Exclusions::default(), &external, now())
+            !evaluate(&busy, None, &Exclusions::default(), &external, &[], now())
                 .iter()
                 .any(|i| i.code == InsightCode::WslIdle)
         );
@@ -778,13 +860,13 @@ mod tests {
         external.docker_up = Some(true);
         external.docker_running_containers = Some(Vec::new());
         let idle = snapshot(vec![process(9, "com.docker.backend.exe", 1024, 0.2, 1800)]);
-        let insights = evaluate(&idle, None, &Exclusions::default(), &external, now());
+        let insights = evaluate(&idle, None, &Exclusions::default(), &external, &[], now());
         assert!(insights.iter().any(|i| i.code == InsightCode::DockerIdle));
 
         external.docker_running_containers = Some(vec![String::from("web")]);
         let busy = snapshot(vec![process(9, "com.docker.backend.exe", 1024, 0.2, 1800)]);
         assert!(
-            !evaluate(&busy, None, &Exclusions::default(), &external, now())
+            !evaluate(&busy, None, &Exclusions::default(), &external, &[], now())
                 .iter()
                 .any(|i| i.code == InsightCode::DockerIdle)
         );
@@ -793,14 +875,21 @@ mod tests {
     #[test]
     fn background_cpu_hog_detects_and_respects_exclusions() {
         let hog = snapshot(vec![process(5, "somejob.exe", 200, 40.0, 600)]);
-        let insights = evaluate(&hog, None, &Exclusions::default(), &no_external(), now());
+        let insights = evaluate(
+            &hog,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now(),
+        );
         assert!(insights
             .iter()
             .any(|i| i.code == InsightCode::BackgroundCpuHog));
 
         let mut exclusions = Exclusions::default();
         exclusions.apps.push(String::from("somejob.exe"));
-        let suppressed = evaluate(&hog, None, &exclusions, &no_external(), now());
+        let suppressed = evaluate(&hog, None, &exclusions, &no_external(), &[], now());
         assert!(!suppressed
             .iter()
             .any(|i| i.code == InsightCode::BackgroundCpuHog));
@@ -816,17 +905,23 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now()
         )
         .iter()
         .any(|i| i.code == InsightCode::BackgroundCpuHog));
 
         let system = snapshot(vec![process(8, "svchost.exe", 200, 40.0, 900)]);
-        assert!(
-            !evaluate(&system, None, &Exclusions::default(), &no_external(), now())
-                .iter()
-                .any(|i| i.code == InsightCode::BackgroundCpuHog)
-        );
+        assert!(!evaluate(
+            &system,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now()
+        )
+        .iter()
+        .any(|i| i.code == InsightCode::BackgroundCpuHog));
     }
 
     #[test]
@@ -841,6 +936,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert!(insights
@@ -861,6 +957,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert!(insights
@@ -876,6 +973,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert!(!insights
@@ -895,6 +993,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now()
         )
         .iter()
@@ -907,6 +1006,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now()
         )
         .iter()
@@ -916,21 +1016,31 @@ mod tests {
     #[test]
     fn electron_idle_fires_for_a_quiet_background_app() {
         let idle = snapshot(vec![process(4, "slack.exe", 800, 0.2, 2400)]);
-        assert!(
-            evaluate(&idle, None, &Exclusions::default(), &no_external(), now())
-                .iter()
-                .any(|i| i.code == InsightCode::ElectronIdle)
-        );
+        assert!(evaluate(
+            &idle,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now()
+        )
+        .iter()
+        .any(|i| i.code == InsightCode::ElectronIdle));
     }
 
     #[test]
     fn dev_server_idle_fires_for_a_quiet_dev_process() {
         let idle = snapshot(vec![process(11, "node.exe", 700, 0.3, 2000)]);
-        assert!(
-            evaluate(&idle, None, &Exclusions::default(), &no_external(), now())
-                .iter()
-                .any(|i| i.code == InsightCode::DevServerIdle)
-        );
+        assert!(evaluate(
+            &idle,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now()
+        )
+        .iter()
+        .any(|i| i.code == InsightCode::DevServerIdle));
     }
 
     #[test]
@@ -941,6 +1051,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert!(insights
@@ -962,7 +1073,14 @@ mod tests {
             cpu: Some(busy_cpu),
             ..snapshot(processes.clone())
         };
-        let insights = evaluate(&busy, None, &Exclusions::default(), &no_external(), now());
+        let insights = evaluate(
+            &busy,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now(),
+        );
         assert!(insights
             .iter()
             .any(|i| i.code == InsightCode::ForegroundStarved));
@@ -976,6 +1094,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now()
         )
         .iter()
@@ -993,11 +1112,16 @@ mod tests {
             cpu: Some(cpu),
             ..snapshot(vec![process(30, "MsMpEng.exe", 300, 40.0, 600)])
         };
-        assert!(
-            evaluate(&scan, None, &Exclusions::default(), &no_external(), now())
-                .iter()
-                .any(|i| i.code == InsightCode::WindowsScan)
-        );
+        assert!(evaluate(
+            &scan,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now()
+        )
+        .iter()
+        .any(|i| i.code == InsightCode::WindowsScan));
     }
 
     #[test]
@@ -1011,11 +1135,16 @@ mod tests {
             cpu: Some(cpu),
             ..snapshot(vec![process(31, "SearchIndexer.exe", 200, 12.0, 600)])
         };
-        assert!(
-            evaluate(&busy, None, &Exclusions::default(), &no_external(), now())
-                .iter()
-                .any(|i| i.code == InsightCode::IndexerBusy)
-        );
+        assert!(evaluate(
+            &busy,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now()
+        )
+        .iter()
+        .any(|i| i.code == InsightCode::IndexerBusy));
     }
 
     #[test]
@@ -1031,11 +1160,112 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert!(insights
             .iter()
             .any(|i| i.code == InsightCode::SamplingDenied));
+    }
+
+    #[test]
+    fn trend_unknown_without_ten_minutes_of_history() {
+        use crate::domain::resources::{TrendEntry, TrendSample};
+        let mut sample = TrendSample {
+            epoch_secs: now() - 300,
+            processes: std::collections::BTreeMap::new(),
+        };
+        sample.processes.insert(
+            1,
+            TrendEntry {
+                name: String::from("grower.exe"),
+                private_bytes: Some(100 << 20),
+                cpu_percent: 1.0,
+                is_foreground: false,
+            },
+        );
+        let trend = crate::engine::monitor::trend(std::slice::from_ref(&sample), 1);
+        assert_eq!(
+            trend.verdict,
+            crate::domain::resources::TrendVerdict::Unknown
+        );
+    }
+
+    #[test]
+    fn possible_leak_fires_on_a_ramp_and_stays_quiet_on_a_flat_line() {
+        use crate::domain::resources::{TrendEntry, TrendSample};
+        // 20 minutes of history: 100 MB -> 500 MB, CPU below 5 %.
+        let mut history = Vec::new();
+        for step in 0..20 {
+            let mut sample = TrendSample {
+                epoch_secs: now() - 1200 + step * 60,
+                processes: std::collections::BTreeMap::new(),
+            };
+            let mb = 100 + step * 20; // 100..480 MB
+            sample.processes.insert(
+                1,
+                TrendEntry {
+                    name: String::from("grower.exe"),
+                    private_bytes: Some((mb) << 20),
+                    cpu_percent: 1.0,
+                    is_foreground: false,
+                },
+            );
+            history.push(sample);
+        }
+        let leak = snapshot(vec![process(1, "grower.exe", 480, 1.0, 7200)]);
+        let insights = evaluate(
+            &leak,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &history,
+            now(),
+        );
+        assert!(insights.iter().any(|i| i.code == InsightCode::PossibleLeak));
+
+        // Flat line: growth under the 20 % / 200 MB bars.
+        let mut flat = Vec::new();
+        for step in 0..20 {
+            let mut sample = TrendSample {
+                epoch_secs: now() - 1200 + step * 60,
+                processes: std::collections::BTreeMap::new(),
+            };
+            sample.processes.insert(
+                1,
+                TrendEntry {
+                    name: String::from("grower.exe"),
+                    private_bytes: Some(300 << 20),
+                    cpu_percent: 1.0,
+                    is_foreground: false,
+                },
+            );
+            flat.push(sample);
+        }
+        let calm = snapshot(vec![process(1, "grower.exe", 300, 1.0, 7200)]);
+        let insights = evaluate(
+            &calm,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &flat,
+            now(),
+        );
+        assert!(!insights.iter().any(|i| i.code == InsightCode::PossibleLeak));
+
+        // Foreground processes are never accused.
+        let mut focused = process(1, "grower.exe", 480, 1.0, 7200);
+        focused.is_foreground = true;
+        let focused_snapshot = snapshot(vec![focused]);
+        let insights = evaluate(
+            &focused_snapshot,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &history,
+            now(),
+        );
+        assert!(!insights.iter().any(|i| i.code == InsightCode::PossibleLeak));
     }
 
     #[test]
@@ -1054,6 +1284,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
+            &[],
             now(),
         );
         assert!(insights.len() <= 3);

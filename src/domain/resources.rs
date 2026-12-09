@@ -407,6 +407,43 @@ pub struct Insight {
     pub priority: u8,
 }
 
+/// One historical entry of a process, for the trend of section 5.5.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TrendEntry {
+    pub name: String,
+    pub private_bytes: Option<u64>,
+    pub cpu_percent: f32,
+    pub is_foreground: bool,
+}
+
+/// One historical sample: the processes observed at that moment.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct TrendSample {
+    /// Unix epoch seconds of the sample.
+    pub epoch_secs: u64,
+    pub processes: std::collections::BTreeMap<u32, TrendEntry>,
+}
+
+/// Least-squares trend of one process (plan section 5.5).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum TrendVerdict {
+    Unknown,
+    Stable,
+    Rising,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Trend {
+    pub verdict: TrendVerdict,
+    /// Least-squares slope, MB per minute.
+    pub slope_mb_per_min: f32,
+    /// Total growth over the window, MB.
+    pub growth_mb: f32,
+    pub growth_pct: f32,
+    /// Window length in minutes.
+    pub window_min: u32,
+}
+
 /// External read-only context the rules may need. `None` means "unknown":
 /// rules that require it stay silent instead of inventing state.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

@@ -82,6 +82,9 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
     let mut tracker = PressureTracker::default();
     let mut samples = 0u32;
     let mut tick: u64 = 0;
+    // Last 5 minutes of top-30 process observations (plan section 5.5).
+    let mut history: std::collections::VecDeque<crate::domain::resources::TrendSample> =
+        std::collections::VecDeque::new();
     let mut external = crate::domain::resources::ExternalContext::default();
     let mut ticks_since_external = EXTERNAL_EVERY;
     let mut probe = match WindowsProbe::new() {
@@ -133,7 +136,36 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let insights = advice::evaluate(&snapshot, pressure, &exclusions, &external, now);
+            let mut trend_sample = crate::domain::resources::TrendSample {
+                epoch_secs: now,
+                processes: std::collections::BTreeMap::new(),
+            };
+            let mut top: Vec<&crate::domain::resources::ProcessFacts> =
+                snapshot.processes.iter().collect();
+            top.sort_by_key(|p| std::cmp::Reverse(p.private_bytes));
+            for process in top.into_iter().take(30) {
+                trend_sample.processes.insert(
+                    process.pid,
+                    crate::domain::resources::TrendEntry {
+                        name: process.name.clone(),
+                        private_bytes: process.private_bytes,
+                        cpu_percent: process.cpu_percent,
+                        is_foreground: process.is_foreground,
+                    },
+                );
+            }
+            history.push_back(trend_sample);
+            while history.len() > 150 {
+                history.pop_front();
+            }
+            let insights = advice::evaluate(
+                &snapshot,
+                pressure,
+                &exclusions,
+                &external,
+                history.make_contiguous(),
+                now,
+            );
             shared.write(ResourcesLive {
                 snapshot: Some(snapshot),
                 pressure,

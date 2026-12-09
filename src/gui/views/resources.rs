@@ -35,7 +35,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     consumers_table(&live, ui);
     ui.add_space(8.0);
-    recommendations(&live, ui);
+    recommendations(app, &live, ui);
 }
 
 fn chip_and_bars(ui: &mut egui::Ui, live: &ResourcesLive) {
@@ -168,49 +168,130 @@ fn consumers_table(live: &ResourcesLive, ui: &mut egui::Ui) {
     });
 }
 
-fn recommendations(live: &ResourcesLive, ui: &mut egui::Ui) {
+fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("Recomendaciones").strong());
     if live.insights.is_empty() {
         widgets::hint(ui, "Sin lecturas suficientes todavía.");
         return;
     }
-    for insight in &live.insights {
+    for (index, insight) in live.insights.iter().enumerate() {
         if insight.code == crate::domain::resources::InsightCode::AllClear {
             widgets::hint(ui, &insight.title);
             continue;
         }
         ui.horizontal(|ui| {
             ui.label(format!("• {}", insight.title));
-            match &insight.action {
-                Some(action) => {
-                    let text = action_label(action.kind);
-                    widgets::button98_tooltip(
-                        ui,
-                        text,
-                        egui::vec2(150.0, 22.0),
-                        false,
-                        "Disponible en una versión próxima; esta pestaña no ejecuta acciones.",
-                    );
-                }
-                None => {
-                    ui.label("(solo explicación)");
-                }
+            if widgets::button98(ui, "Detalle…", egui::vec2(90.0, 22.0), true) {
+                app.resources_detail = Some(index);
             }
         });
     }
 }
 
-fn action_label(kind: crate::domain::resources::ActionKind) -> &'static str {
-    use crate::domain::resources::ActionKind::*;
-    match kind {
-        Inspect => "Ver detalle…",
-        StopWsl => "Detener WSL2…",
-        StopDocker => "Detener Docker…",
-        CloseApp => "Cerrar app…",
-        StopProcess => "Detener proceso…",
-        EfficiencyMode => "Modo eficiencia…",
-        LowPriority => "Prioridad baja…",
-        RestartExplorer => "Reiniciar Explorer…",
-        RestoreSession => "Restaurar sesión…",
+/// Evidence modal of one recommendation (plan section 7.7): what it saw,
+/// what would happen if acted upon. Nothing executes from this dialog.
+pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
+    if app.resources_detail.is_none() {
+        return;
+    }
+    let live = app.resources.read();
+    let Some(index) = app.resources_detail else {
+        return;
+    };
+    let Some(insight) = live.insights.get(index) else {
+        app.resources_detail = None;
+        return;
+    };
+    let mut open = true;
+    let mut closed = false;
+    egui::Window::new("Detalle de la recomendación")
+        .open(&mut open)
+        .collapsible(false)
+        .title_bar(false)
+        .min_width(480.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::default()
+                .fill(theme::PANEL_BG)
+                .stroke(egui::Stroke::new(
+                    2.0_f32,
+                    egui::Color32::from_rgb(0x40, 0x40, 0x40),
+                ))
+                .inner_margin(10.0),
+        )
+        .show(ctx, |ui| {
+            widgets::title_strip(ui, "Detalle");
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(&insight.title).strong());
+            ui.add_space(6.0);
+            ui.label("Evidencia:");
+            theme::sunken(ui, theme::SUNKEN_BG, true, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        if let Ok(pretty) = serde_json::to_string_pretty(&insight.evidence) {
+                            ui.add(egui::Label::new(egui::RichText::new(pretty).monospace()));
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            ui.label(what_if(&insight.code));
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button98(ui, "Entendido", egui::vec2(110.0, 24.0), true) {
+                    closed = true;
+                }
+            });
+        });
+    closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if closed || !open {
+        app.resources_detail = None;
+    }
+}
+
+/// What would happen if the offered action ran (plan section 5.8, one
+/// sentence). No button executes here yet (Fase 3).
+fn what_if(code: &crate::domain::resources::InsightCode) -> &'static str {
+    use crate::domain::resources::InsightCode::*;
+    match code {
+        PressureCommit | PressurePaging => {
+            "El detalle abriría la tabla de consumidores para revisar los tres mayores."
+        }
+        WslIdle => {
+            "Ejecutaría «wsl --shutdown»: se cierran las terminales Linux; los archivos no se borran y WSL2 vuelve al abrir una distro."
+        }
+        DockerIdle => {
+            "Ejecutaría «docker desktop stop»: se detienen los contenedores; imágenes y volúmenes no se borran."
+        }
+        BrowserBackground => {
+            "Abriría los procesos del navegador para revisarlos o cerrarlos uno a uno."
+        }
+        ElectronIdle => {
+            "Cerraría la ventana de la app; si queda en la bandeja, ofrecería salir desde ella."
+        }
+        DevServerIdle => {
+            "Detendría ese proceso concreto; los archivos no se tocan."
+        }
+        ExplorerBloat => {
+            "Reiniciaría Explorer: Windows lo relanza solo y se cierran las ventanas de carpetas."
+        }
+        BackgroundCpuHog => {
+            "Aplicaría el modo eficiencia al proceso: sigue vivo, con menos turnos de CPU."
+        }
+        ForegroundStarved => {
+            "Pondría el mayor consumidor de fondo en prioridad baja; se restaura al terminar."
+        }
+        PossibleLeak => {
+            "Mostraría la curva de crecimiento para decidir reiniciar o reportar."
+        }
+        WindowsScan | IndexerBusy => {
+            "Es temporal: esperar. No se desactiva ningún servicio."
+        }
+        SamplingDenied => {
+            "Se explica y se continúa con el resto; nada se toca."
+        }
+        AllClear => "",
+        SessionPending | StartupHeavy | Unknown => "",
     }
 }

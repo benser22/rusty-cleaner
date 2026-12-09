@@ -429,7 +429,7 @@ pub fn run_advise(options: &AdviseOptions) -> i32 {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let insights =
-        crate::engine::advice::evaluate(&snapshot, pressure, &exclusions, &external, now);
+        crate::engine::advice::evaluate(&snapshot, pressure, &exclusions, &external, &[], now);
 
     if options.json {
         #[derive(Serialize)]

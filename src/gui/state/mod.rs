@@ -265,6 +265,8 @@ pub struct App {
     pub restore_repaint_until: Option<std::time::Instant>,
     /// Live state of the Rendimiento tab, shared with its sampler.
     pub resources: std::sync::Arc<resources::ResourcesShared>,
+    /// Insight index shown in the detail modal of the Rendimiento tab.
+    pub resources_detail: Option<usize>,
     /// One-shot guard: the sampler thread starts on the first visit.
     pub resources_sampler_started: bool,
 }
@@ -357,6 +359,7 @@ impl App {
             receiver: None,
             resources: std::sync::Arc::new(resources::ResourcesShared::new()),
             resources_sampler_started: false,
+            resources_detail: None,
         }
     }
 

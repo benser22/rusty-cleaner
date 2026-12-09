@@ -69,6 +69,72 @@ pub fn sorted_processes(
     rows
 }
 
+/// Least-squares trend of one process over the history (plan section 5.5).
+/// With fewer than two points or a window under 10 minutes the verdict is
+/// `Unknown`: no leak claim without enough observation.
+pub fn trend(
+    history: &[crate::domain::resources::TrendSample],
+    pid: u32,
+) -> crate::domain::resources::Trend {
+    use crate::domain::resources::{Trend, TrendVerdict};
+    let unknown = Trend {
+        verdict: TrendVerdict::Unknown,
+        slope_mb_per_min: 0.0,
+        growth_mb: 0.0,
+        growth_pct: 0.0,
+        window_min: 0,
+    };
+    let mut points: Vec<(f64, f64)> = history
+        .iter()
+        .filter_map(|sample| {
+            sample
+                .processes
+                .get(&pid)
+                .and_then(|entry| entry.private_bytes)
+                .map(|private| (sample.epoch_secs as f64, private as f64))
+        })
+        .collect();
+    if points.len() < 2 {
+        return unknown;
+    }
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let window = points.last().unwrap().0 - points.first().unwrap().0;
+    if window < 600.0 {
+        return unknown;
+    }
+    let n = points.len() as f64;
+    let mean_t = points.iter().map(|(t, _)| t).sum::<f64>() / n;
+    let mean_b = points.iter().map(|(_, b)| b).sum::<f64>() / n;
+    let mut cov = 0.0;
+    let mut var_t = 0.0;
+    for (t, b) in &points {
+        cov += (t - mean_t) * (b - mean_b);
+        var_t += (t - mean_t) * (t - mean_t);
+    }
+    if var_t <= 0.0 {
+        return unknown;
+    }
+    let slope_bytes_per_sec = cov / var_t;
+    let growth_bytes = points.last().unwrap().1 - points.first().unwrap().1;
+    let first = points.first().unwrap().1.max(1.0);
+    let (slope_mb_per_min, growth_mb, growth_pct) = (
+        (slope_bytes_per_sec * 60.0 / (1u64 << 20) as f64) as f32,
+        (growth_bytes / (1u64 << 20) as f64) as f32,
+        (growth_bytes / first * 100.0) as f32,
+    );
+    Trend {
+        verdict: if slope_mb_per_min > 0.5 && growth_mb > 0.0 {
+            TrendVerdict::Rising
+        } else {
+            TrendVerdict::Stable
+        },
+        slope_mb_per_min,
+        growth_mb,
+        growth_pct,
+        window_min: (window / 60.0) as u32,
+    }
+}
+
 /// Builds a snapshot from already sampled facts (tick set by the caller).
 pub fn snapshot(
     tick_ms: u64,
