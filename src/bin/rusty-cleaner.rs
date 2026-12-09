@@ -25,6 +25,21 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some(Command::Resources { action }) => match action {
+            rusty_cleaner::cli::args::ResourcesAction::Status {
+                interval,
+                samples,
+                json,
+            } => {
+                std::process::exit(commands::resources::run_status(
+                    &commands::resources::StatusOptions {
+                        interval,
+                        samples,
+                        json,
+                    },
+                ));
+            }
+        },
         Some(Command::Whitelist { action }) => {
             std::process::exit(commands::whitelist::run(action));
         }

@@ -5,4 +5,5 @@ pub mod assessment;
 pub mod cleaning;
 pub mod finding;
 pub mod report;
+pub mod resources;
 pub mod rule;

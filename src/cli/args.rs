@@ -153,6 +153,11 @@ pub enum Command {
         #[arg(long)]
         explain: bool,
     },
+    /// Read-only view of memory, pressure and consumers
+    Resources {
+        #[command(subcommand)]
+        action: ResourcesAction,
+    },
     /// Read-only scan that explains every recommendation
     Explain {
         /// Catalog application (e.g. "cursor"); only applies to restos
@@ -164,6 +169,22 @@ pub enum Command {
         /// Alias of `--category app-leftover` (kept for compatibility)
         #[arg(long)]
         deep: bool,
+    },
+}
+
+/// Subcommands of `resources`; every one of them is read-only.
+#[derive(Subcommand, Debug)]
+pub enum ResourcesAction {
+    /// Snapshot of memory, pressure and top consumers
+    Status {
+        /// Seconds between samples
+        #[arg(long, default_value_t = 2)]
+        interval: u64,
+        /// Samples to take (0 = run until Ctrl+C)
+        #[arg(long, default_value_t = 0)]
+        samples: u32,
+        #[arg(long)]
+        json: bool,
     },
 }
 

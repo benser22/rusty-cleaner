@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod duplicates;
 pub mod inventory;
 pub mod leftovers;
+pub mod monitor;
 pub mod protect;
 pub mod restore_clean;
 pub mod safety;
