@@ -4,7 +4,8 @@
 //! handles (plan section 8.5).
 
 use crate::domain::resources::{
-    group_processes, pressure_from_input, Pressure, PressureInput, ProcessFacts, Snapshot,
+    group_processes, pressure_from_input, Pressure, PressureInput, ProcessFacts, ProcessSort,
+    Snapshot,
 };
 
 /// Instantaneous pressure of one sample. `None` when the commit limit is
@@ -41,6 +42,31 @@ pub fn top_groups(
     });
     groups.truncate(limit);
     groups
+}
+
+/// The `resources processes` list: sorted, limited and read-only. Ties fall
+/// back to the process id so the order is stable across refreshes.
+pub fn sorted_processes(
+    processes: &[ProcessFacts],
+    sort: crate::domain::resources::ProcessSort,
+    limit: usize,
+) -> Vec<ProcessFacts> {
+    let mut rows: Vec<ProcessFacts> = processes.to_vec();
+    match sort {
+        ProcessSort::Memory => rows.sort_by(|a, b| {
+            b.working_set
+                .cmp(&a.working_set)
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        ProcessSort::Cpu => rows.sort_by(|a, b| {
+            b.cpu_percent
+                .partial_cmp(&a.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+    }
+    rows.truncate(limit);
+    rows
 }
 
 /// Builds a snapshot from already sampled facts (tick set by the caller).
@@ -100,6 +126,38 @@ mod tests {
         // The absolute floor still applies through avail_gb = 0.
         assert!(pressure.score >= 43, "score={}", pressure.score);
         assert!(pressure.estimated);
+    }
+
+    #[test]
+    fn sorted_processes_by_memory_desc_and_stable_ties() {
+        let process = |pid: u32, name: &str, ws: u64, cpu: f32| ProcessFacts {
+            pid,
+            name: name.into(),
+            exe: None,
+            working_set: ws,
+            private_bytes: Some(ws),
+            cpu_percent: cpu,
+            start_time: 0,
+            session_id: None,
+            has_window: false,
+            is_foreground: false,
+            critical: false,
+            access_denied: false,
+        };
+        let processes = vec![
+            process(1, "a", 100, 1.0),
+            process(2, "b", 900, 0.5),
+            process(3, "c", 500, 3.0),
+            process(4, "d", 900, 0.0),
+        ];
+        let by_memory = sorted_processes(&processes, ProcessSort::Memory, 10);
+        let pids: Vec<u32> = by_memory.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![2, 4, 3, 1]);
+        let by_cpu = sorted_processes(&processes, ProcessSort::Cpu, 10);
+        let pids: Vec<u32> = by_cpu.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![3, 1, 2, 4]);
+        let limited = sorted_processes(&processes, ProcessSort::Memory, 2);
+        assert_eq!(limited.len(), 2);
     }
 
     #[test]

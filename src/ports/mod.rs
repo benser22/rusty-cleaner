@@ -1,5 +1,6 @@
 //! I/O ports: traits and adapters the engine consumes via injection.
 
+pub mod actions;
 pub mod autostart;
 pub mod elevation;
 pub mod env;

@@ -47,6 +47,15 @@ pub struct CpuFacts {
     pub logical_cores: u32,
 }
 
+/// Sort key of the `resources processes` view (plan section 7.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessSort {
+    /// Working set, descending (default).
+    Memory,
+    /// CPU share, descending.
+    Cpu,
+}
+
 /// One process observation. Identity rules come later (`start_time` is
 /// already here so actions can never work with names alone).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -323,6 +332,93 @@ pub fn group_processes(processes: &[ProcessFacts]) -> Vec<ProcessGroup> {
     by_key.into_values().collect()
 }
 
+/// Closed catalog of recommendation codes (plan section 5.6). Unknown codes
+/// from future versions deserialize as `Unknown` instead of failing.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum InsightCode {
+    PressureCommit,
+    PressurePaging,
+    WslIdle,
+    DockerIdle,
+    BrowserBackground,
+    ElectronIdle,
+    DevServerIdle,
+    PossibleLeak,
+    ExplorerBloat,
+    BackgroundCpuHog,
+    ForegroundStarved,
+    WindowsScan,
+    IndexerBusy,
+    StartupHeavy,
+    SessionPending,
+    SamplingDenied,
+    AllClear,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the UI may offer against an insight (plan section 5.6).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    Inspect,
+    StopWsl,
+    StopDocker,
+    CloseApp,
+    StopProcess,
+    EfficiencyMode,
+    LowPriority,
+    RestartExplorer,
+    RestoreSession,
+}
+
+/// Risk classes of section 6.1: `a1` reversible in session, `a2` restart of
+/// a service, `a3` window with unsaved work.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionRisk {
+    #[serde(rename = "a1")]
+    A1,
+    #[serde(rename = "a2")]
+    A2,
+    #[serde(rename = "a3")]
+    A3,
+}
+
+/// The one action a recommendation offers, with its risk class.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ActionSuggestion {
+    pub kind: ActionKind,
+    pub risk: ActionRisk,
+}
+
+/// One recommendation: code, confidence, Spanish title, evidence and the
+/// offered action. `priority` drives the sort (benefit x confidence) and is
+/// not shown to the user.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Insight {
+    pub code: InsightCode,
+    pub confidence: crate::domain::assessment::Confidence,
+    pub title: String,
+    pub evidence: serde_json::Value,
+    pub action: Option<ActionSuggestion>,
+    #[serde(skip)]
+    pub priority: u8,
+}
+
+/// External read-only context the rules may need. `None` means "unknown":
+/// rules that require it stay silent instead of inventing state.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ExternalContext {
+    /// Running distros of `wsl -l --running` (None = could not check).
+    pub wsl_running_distros: Option<Vec<String>>,
+    /// Running containers of `docker ps` (None = Docker down or no answer).
+    pub docker_running_containers: Option<Vec<String>>,
+    /// True when Docker's backend answered as up.
+    pub docker_up: Option<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +620,30 @@ mod tests {
         assert!(json.contains("\"level\":\"critical\""));
         let back: Pressure = serde_json::from_str(&json).unwrap();
         assert_eq!(back, pressure);
+    }
+}
+
+#[cfg(test)]
+mod insight_tests {
+    use super::*;
+
+    #[test]
+    fn insight_code_roundtrip_keeps_snake_case() {
+        let json = serde_json::to_string(&InsightCode::PressureCommit).unwrap();
+        assert_eq!(json, "\"pressure_commit\"");
+        let back: InsightCode = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, InsightCode::PressureCommit);
+    }
+
+    #[test]
+    fn unknown_codes_from_future_versions_do_not_fail() {
+        let value: InsightCode = serde_json::from_str("\"something_new\"").unwrap();
+        assert_eq!(value, InsightCode::Unknown);
+    }
+
+    #[test]
+    fn action_risk_keeps_the_a1_a2_a3_names() {
+        let json = serde_json::to_string(&ActionRisk::A2).unwrap();
+        assert_eq!(json, "\"a2\"");
     }
 }
