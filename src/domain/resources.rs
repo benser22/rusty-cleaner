@@ -294,6 +294,19 @@ pub struct ProcessGroup {
     pub all_critical: bool,
 }
 
+/// The grouping key of one process: exe file stem, or the bare name when
+/// the path is unknown. Shared by grouping, selection and trends.
+pub fn group_key(process: &ProcessFacts) -> String {
+    process
+        .exe
+        .as_ref()
+        .and_then(|p| {
+            p.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| process.name.clone())
+}
+
 /// Aggregates processes per executable path (or name when there is no path).
 pub fn group_processes(processes: &[ProcessFacts]) -> Vec<ProcessGroup> {
     use std::collections::BTreeMap;
@@ -411,6 +424,8 @@ pub struct Insight {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TrendEntry {
     pub name: String,
+    /// Executable path as observed (empty when unknown).
+    pub exe: String,
     pub private_bytes: Option<u64>,
     pub cpu_percent: f32,
     pub is_foreground: bool,

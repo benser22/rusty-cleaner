@@ -33,7 +33,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     chip_and_bars(ui, &live);
     ui.add_space(8.0);
-    consumers_table(&live, ui);
+    consumers_table(app, &live, ui);
     ui.add_space(8.0);
     recommendations(app, &live, ui);
 }
@@ -118,8 +118,21 @@ fn meter(ui: &mut egui::Ui, label: &str, used: u64, total: u64, used_text: &str,
     });
 }
 
-fn consumers_table(live: &ResourcesLive, ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new("Mayores consumidores").strong());
+/// Consumers table with a frozen order while the user reads: once frozen,
+/// rows keep their place and only the values refresh; a button reorders.
+/// Clicking a row opens the group detail modal.
+fn consumers_table(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Mayores consumidores").strong());
+        if widgets::button98(
+            ui,
+            "Ordenar ahora",
+            egui::vec2(110.0, 20.0),
+            live.snapshot.is_some(),
+        ) {
+            app.resources_order = None;
+        }
+    });
     let Some(snapshot) = &live.snapshot else {
         return;
     };
@@ -127,6 +140,33 @@ fn consumers_table(live: &ResourcesLive, ui: &mut egui::Ui) {
     if groups.is_empty() {
         widgets::hint(ui, "La lista de procesos llegó vacía; reintentando.");
         return;
+    }
+    // Freeze: keep names that still exist in place, append new ones.
+    let order = match &app.resources_order {
+        Some(order) => {
+            let mut frozen: Vec<String> = order
+                .iter()
+                .filter(|name| groups.iter().any(|g| g.name == **name))
+                .cloned()
+                .collect();
+            for group in &groups {
+                if !frozen.contains(&group.name) {
+                    frozen.push(group.name.clone());
+                }
+            }
+            frozen
+        }
+        None => {
+            let order: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
+            app.resources_order = Some(order.clone());
+            order
+        }
+    };
+    let mut ordered: Vec<&crate::domain::resources::ProcessGroup> = Vec::new();
+    for name in &order {
+        if let Some(group) = groups.iter().find(|g| &g.name == name) {
+            ordered.push(group);
+        }
     }
     theme::sunken(ui, theme::SUNKEN_BG, true, |ui| {
         egui::ScrollArea::vertical()
@@ -142,27 +182,48 @@ fn consumers_table(live: &ResourcesLive, ui: &mut egui::Ui) {
                 ] {
                     widgets::table_header_cell(ui, width, title, false, None);
                 }
-                for group in groups {
-                    ui.horizontal(|ui| {
-                        widgets::table_cell(ui, 210.0, 18.0, |ui| {
-                            ui.add(
-                                egui::Label::new(group.name.as_str())
-                                    .wrap_mode(egui::TextWrapMode::Truncate),
-                            );
-                        });
-                        widgets::table_cell(ui, 80.0, 18.0, |ui| {
-                            ui.label(group.processes.to_string());
-                        });
-                        widgets::table_cell(ui, 90.0, 18.0, |ui| {
-                            ui.label(crate::util::human(group.working_set));
-                        });
-                        widgets::table_cell(ui, 90.0, 18.0, |ui| {
-                            ui.label(format!("{:.1} %", group.cpu_percent));
-                        });
-                        widgets::table_cell(ui, 70.0, 18.0, |ui| {
-                            ui.label(if group.has_window { "sí" } else { "—" });
-                        });
-                    });
+                for group in ordered {
+                    let selected = app.resources_selected.as_deref() == Some(group.name.as_str());
+                    let response = ui
+                        .scope(|ui| {
+                            ui.horizontal(|ui| {
+                                if selected {
+                                    ui.visuals_mut().selection.bg_fill =
+                                        egui::Color32::from_rgb(0x00, 0x00, 0x80);
+                                }
+                                ui.set_min_width(540.0);
+                                widgets::table_cell(ui, 210.0, 18.0, |ui| {
+                                    ui.add(
+                                        egui::Label::new(group.name.as_str())
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                });
+                                widgets::table_cell(ui, 80.0, 18.0, |ui| {
+                                    ui.label(group.processes.to_string());
+                                });
+                                widgets::table_cell(ui, 90.0, 18.0, |ui| {
+                                    ui.label(crate::util::human(group.working_set));
+                                });
+                                widgets::table_cell(ui, 90.0, 18.0, |ui| {
+                                    ui.label(format!("{:.1} %", group.cpu_percent));
+                                });
+                                widgets::table_cell(ui, 70.0, 18.0, |ui| {
+                                    ui.label(if group.has_window { "sí" } else { "—" });
+                                });
+                            });
+                        })
+                        .response;
+                    if response.interact(egui::Sense::click()).clicked() {
+                        app.resources_selected = Some(group.name.clone());
+                        app.resources_group_detail = Some(group.name.clone());
+                    }
+                    if selected {
+                        ui.painter().rect_filled(
+                            response.rect,
+                            0.0,
+                            egui::Color32::from_rgb(0x00, 0x00, 0x80),
+                        );
+                    }
                 }
             });
     });
@@ -293,5 +354,117 @@ fn what_if(code: &crate::domain::resources::InsightCode) -> &'static str {
         }
         AllClear => "",
         SessionPending | StartupHeavy | Unknown => "",
+    }
+}
+
+/// Group detail modal (Fase 3): members as seen by the sampler plus the
+/// recent curve of the group. Nothing executes from this dialog.
+pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(name) = app.resources_group_detail.clone() else {
+        return;
+    };
+    let live = app.resources.read();
+    let Some(snapshot) = &live.snapshot else {
+        app.resources_group_detail = None;
+        return;
+    };
+    let members: Vec<&crate::domain::resources::ProcessFacts> = snapshot
+        .processes
+        .iter()
+        .filter(|p| crate::domain::resources::group_key(p) == name)
+        .collect();
+    let mut open = true;
+    let mut closed = false;
+    egui::Window::new(format!("Detalle de {name}"))
+        .open(&mut open)
+        .collapsible(false)
+        .title_bar(false)
+        .min_width(560.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::default()
+                .fill(theme::PANEL_BG)
+                .stroke(egui::Stroke::new(
+                    2.0_f32,
+                    egui::Color32::from_rgb(0x40, 0x40, 0x40),
+                ))
+                .inner_margin(10.0),
+        )
+        .show(ctx, |ui| {
+            widgets::title_strip(ui, "Detalle");
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(&name).strong());
+            ui.add_space(6.0);
+            // Recent curve of the group from the sampler history.
+            let trend = crate::engine::monitor::group_trend(&live.history, &name);
+            if trend.verdict != crate::domain::resources::TrendVerdict::Unknown {
+                ui.label(format!(
+                    "Últimos {} min: {} en total ({:.0} %), pendiente {:.1} MB/min",
+                    trend.window_min,
+                    if trend.verdict == crate::domain::resources::TrendVerdict::Rising {
+                        "crece"
+                    } else {
+                        "estable"
+                    },
+                    trend.growth_pct,
+                    trend.slope_mb_per_min
+                ));
+            } else {
+                ui.label("Observando todavía: la curva aparece a los 10 minutos.");
+            }
+            ui.add_space(6.0);
+            ui.label("Procesos del grupo:");
+            theme::sunken(ui, theme::SUNKEN_BG, true, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for (width, title) in [
+                            (60.0, "PID"),
+                            (160.0, "Nombre"),
+                            (90.0, "Memoria"),
+                            (80.0, "CPU"),
+                            (90.0, "Ventana"),
+                        ] {
+                            widgets::table_header_cell(ui, width, title, false, None);
+                        }
+                        for member in &members {
+                            ui.horizontal(|ui| {
+                                widgets::table_cell(ui, 60.0, 18.0, |ui| {
+                                    ui.label(member.pid.to_string());
+                                });
+                                widgets::table_cell(ui, 160.0, 18.0, |ui| {
+                                    ui.add(
+                                        egui::Label::new(member.name.as_str())
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                });
+                                widgets::table_cell(ui, 90.0, 18.0, |ui| {
+                                    ui.label(crate::util::human(member.working_set));
+                                });
+                                widgets::table_cell(ui, 80.0, 18.0, |ui| {
+                                    ui.label(format!("{:.1} %", member.cpu_percent));
+                                });
+                                widgets::table_cell(ui, 90.0, 18.0, |ui| {
+                                    ui.label(if member.has_window { "sí" } else { "—" });
+                                });
+                            });
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                "Sin acciones desde aquí todavía: las sugerencias siguen en la lista superior.",
+            );
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button98(ui, "Cerrar", egui::vec2(110.0, 24.0), true) {
+                    closed = true;
+                }
+            });
+        });
+    closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if closed || !open {
+        app.resources_group_detail = None;
     }
 }

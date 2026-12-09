@@ -158,5 +158,6 @@ impl eframe::App for App {
         views::apps::confirm_dialog_public(self, ctx);
         views::about::dialog(self, ctx);
         views::resources::detail_dialog(self, ctx);
+        views::resources::group_detail_dialog(self, ctx);
     }
 }

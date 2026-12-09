@@ -29,6 +29,8 @@ pub struct ResourcesLive {
     pub error: Option<String>,
     /// Last update, as a monotonically increasing tick counter.
     pub tick: u64,
+    /// Last 5 minutes of top-30 observations (plan section 5.5).
+    pub history: std::sync::Arc<Vec<crate::domain::resources::TrendSample>>,
 }
 
 /// Shared between the sampler thread and the paint thread.
@@ -148,6 +150,11 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                     process.pid,
                     crate::domain::resources::TrendEntry {
                         name: process.name.clone(),
+                        exe: process
+                            .exe
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
                         private_bytes: process.private_bytes,
                         cpu_percent: process.cpu_percent,
                         is_foreground: process.is_foreground,
@@ -166,6 +173,7 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 history.make_contiguous(),
                 now,
             );
+            let history = std::sync::Arc::new(history.make_contiguous().to_vec());
             shared.write(ResourcesLive {
                 snapshot: Some(snapshot),
                 pressure,
@@ -173,6 +181,7 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 insights,
                 error: None,
                 tick,
+                history,
             });
         }
         std::thread::sleep(if active {

@@ -135,6 +135,75 @@ pub fn trend(
     }
 }
 
+/// Trend of a whole group: the private bytes of every member are summed
+/// per sample, then the same least squares applies (plan section 5.5).
+pub fn group_trend(
+    history: &[crate::domain::resources::TrendSample],
+    group_key: &str,
+) -> crate::domain::resources::Trend {
+    use crate::domain::resources::TrendVerdict;
+    let unknown = crate::domain::resources::Trend {
+        verdict: TrendVerdict::Unknown,
+        slope_mb_per_min: 0.0,
+        growth_mb: 0.0,
+        growth_pct: 0.0,
+        window_min: 0,
+    };
+    let mut points: Vec<(f64, f64)> = history
+        .iter()
+        .map(|sample| {
+            let total: f64 = sample
+                .processes
+                .values()
+                .filter(|entry| {
+                    let key = std::path::Path::new(&entry.exe)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| entry.name.clone());
+                    key.eq_ignore_ascii_case(group_key)
+                })
+                .filter_map(|entry| entry.private_bytes)
+                .map(|bytes| bytes as f64)
+                .sum();
+            (sample.epoch_secs as f64, total)
+        })
+        .collect();
+    if points.len() < 2 {
+        return unknown;
+    }
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let window = points.last().unwrap().0 - points.first().unwrap().0;
+    if window < 600.0 {
+        return unknown;
+    }
+    let n = points.len() as f64;
+    let mean_t = points.iter().map(|(t, _)| t).sum::<f64>() / n;
+    let mean_b = points.iter().map(|(_, b)| b).sum::<f64>() / n;
+    let mut cov = 0.0;
+    let mut var_t = 0.0;
+    for (t, b) in &points {
+        cov += (t - mean_t) * (b - mean_b);
+        var_t += (t - mean_t) * (t - mean_t);
+    }
+    if var_t <= 0.0 {
+        return unknown;
+    }
+    let slope_bytes_per_sec = cov / var_t;
+    let growth_bytes = points.last().unwrap().1 - points.first().unwrap().1;
+    let first = points.first().unwrap().1.max(1.0);
+    crate::domain::resources::Trend {
+        verdict: if slope_bytes_per_sec * 60.0 / (1u64 << 20) as f64 > 0.5 && growth_bytes > 0.0 {
+            TrendVerdict::Rising
+        } else {
+            TrendVerdict::Stable
+        },
+        slope_mb_per_min: (slope_bytes_per_sec * 60.0 / (1u64 << 20) as f64) as f32,
+        growth_mb: (growth_bytes / (1u64 << 20) as f64) as f32,
+        growth_pct: (growth_bytes / first * 100.0) as f32,
+        window_min: (window / 60.0) as u32,
+    }
+}
+
 /// Builds a snapshot from already sampled facts (tick set by the caller).
 pub fn snapshot(
     tick_ms: u64,
@@ -152,6 +221,13 @@ pub fn snapshot(
 
 #[cfg(test)]
 mod tests {
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
     use super::*;
     use crate::domain::resources::{MemoryFacts, PressureLevel};
 
@@ -224,6 +300,46 @@ mod tests {
         assert_eq!(pids, vec![3, 1, 2, 4]);
         let limited = sorted_processes(&processes, ProcessSort::Memory, 2);
         assert_eq!(limited.len(), 2);
+    }
+
+    #[test]
+    fn group_trend_sums_the_members_per_sample() {
+        use crate::domain::resources::{TrendEntry, TrendSample};
+        let mut history = Vec::new();
+        for step in 0..20 {
+            let mut sample = TrendSample {
+                epoch_secs: now() - 1200 + step * 60,
+                processes: std::collections::BTreeMap::new(),
+            };
+            sample.processes.insert(
+                1,
+                TrendEntry {
+                    name: String::from("grower.exe"),
+                    exe: String::from(r"C:\apps\grower.exe"),
+                    private_bytes: Some(50 << 20),
+                    cpu_percent: 1.0,
+                    is_foreground: false,
+                },
+            );
+            sample.processes.insert(
+                2,
+                TrendEntry {
+                    name: String::from("grower.exe"),
+                    exe: String::from(r"C:\apps\grower.exe"),
+                    private_bytes: Some((50 + step * 10) << 20),
+                    cpu_percent: 1.0,
+                    is_foreground: false,
+                },
+            );
+            history.push(sample);
+        }
+        let trend = group_trend(&history, "grower");
+        assert_eq!(
+            trend.verdict,
+            crate::domain::resources::TrendVerdict::Rising
+        );
+        assert!(trend.growth_mb >= 170.0);
+        assert_eq!(trend.window_min, 19);
     }
 
     #[test]

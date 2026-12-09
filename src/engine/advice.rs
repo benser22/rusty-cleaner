@@ -1179,6 +1179,7 @@ mod tests {
             1,
             TrendEntry {
                 name: String::from("grower.exe"),
+                exe: String::new(),
                 private_bytes: Some(100 << 20),
                 cpu_percent: 1.0,
                 is_foreground: false,
@@ -1206,6 +1207,7 @@ mod tests {
                 1,
                 TrendEntry {
                     name: String::from("grower.exe"),
+                    exe: String::new(),
                     private_bytes: Some((mb) << 20),
                     cpu_percent: 1.0,
                     is_foreground: false,
@@ -1235,6 +1237,7 @@ mod tests {
                 1,
                 TrendEntry {
                     name: String::from("grower.exe"),
+                    exe: String::new(),
                     private_bytes: Some(300 << 20),
                     cpu_percent: 1.0,
                     is_foreground: false,

@@ -267,6 +267,12 @@ pub struct App {
     pub resources: std::sync::Arc<resources::ResourcesShared>,
     /// Insight index shown in the detail modal of the Rendimiento tab.
     pub resources_detail: Option<usize>,
+    /// Frozen order of the consumers table (None = sort on next frame).
+    pub resources_order: Option<Vec<String>>,
+    /// Selected group name in the consumers table.
+    pub resources_selected: Option<String>,
+    /// Group name shown in the group detail modal.
+    pub resources_group_detail: Option<String>,
     /// One-shot guard: the sampler thread starts on the first visit.
     pub resources_sampler_started: bool,
 }
@@ -360,6 +366,9 @@ impl App {
             resources: std::sync::Arc::new(resources::ResourcesShared::new()),
             resources_sampler_started: false,
             resources_detail: None,
+            resources_order: None,
+            resources_selected: None,
+            resources_group_detail: None,
         }
     }
 
