@@ -238,6 +238,24 @@ pub enum ResourcesAction {
         #[arg(long)]
         json: bool,
     },
+    /// Change the active power plan (A2: needs --yes after seeing the
+    /// plan); --list only reads, --restore undoes the newest session
+    PowerPlan {
+        /// GUID of the plan to activate (see --list)
+        #[arg(value_name = "GUID")]
+        guid: Option<String>,
+        /// List the plans of this machine (read-only)
+        #[arg(long)]
+        list: bool,
+        /// Restore the previous plan recorded in a session
+        #[arg(long)]
+        restore: bool,
+        /// Confirm the action (without it, only the plan is printed)
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Close an app gracefully (A2: needs --yes after seeing the plan)
     Close {
         /// Process id (see `resources processes`)

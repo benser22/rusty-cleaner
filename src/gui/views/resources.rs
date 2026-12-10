@@ -265,12 +265,24 @@ fn sessions_and_history(live: &ResourcesLive, ui: &mut egui::Ui) {
         for session in &live.sessions {
             ui.label(format!("• {} — {}", session.session_id, session.started_at));
             for change in &session.changes {
-                ui.label(format!(
-                    "    {} (PID {}): {}",
-                    change.name,
-                    change.pid,
-                    session_change_label(change.kind)
-                ));
+                match change.pid {
+                    Some(pid) => {
+                        ui.label(format!(
+                            "    {} (PID {}): {}",
+                            change.name,
+                            pid,
+                            session_change_label(change.kind)
+                        ));
+                    }
+                    None => {
+                        ui.label(format!(
+                            "    {}: {} ({})",
+                            change.name,
+                            session_change_label(change.kind),
+                            change.detail
+                        ));
+                    }
+                }
             }
         }
     }
@@ -299,6 +311,7 @@ fn session_change_label(kind: &str) -> &'static str {
     match kind {
         "efficiency_mode" => "modo eficiencia",
         "low_priority" => "prioridad baja",
+        "power_plan" => "plan de energía",
         _ => "ajuste reversible",
     }
 }
@@ -553,6 +566,7 @@ mod tests {
     fn session_change_labels_name_each_kind() {
         assert_eq!(session_change_label("efficiency_mode"), "modo eficiencia");
         assert_eq!(session_change_label("low_priority"), "prioridad baja");
+        assert_eq!(session_change_label("power_plan"), "plan de energía");
         assert_eq!(session_change_label("otro"), "ajuste reversible");
     }
 

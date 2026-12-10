@@ -19,6 +19,26 @@ pub struct ThrottlingState {
     pub state: u32,
 }
 
+/// Built-in Balanced plan; offered by name when a previous plan is gone.
+pub const BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+
+/// True for an 8-4-4-4-12 hex GUID (braces tolerated, case-insensitive).
+pub fn is_valid_guid(text: &str) -> bool {
+    let text = text.trim().trim_matches(['{', '}']);
+    let parts: Vec<&str> = text.split('-').collect();
+    let widths = [8usize, 4, 4, 4, 12];
+    parts.len() == widths.len()
+        && parts
+            .iter()
+            .zip(widths)
+            .all(|(part, width)| part.len() == width && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The GUID in canonical lowercase form (braces removed).
+pub fn normalize_guid(text: &str) -> String {
+    text.trim().trim_matches(['{', '}']).to_ascii_lowercase()
+}
+
 /// What happens to one adjustment when the app exits: process settings die
 /// with their process, so nothing is forced on exit.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +65,14 @@ pub struct ProcessAdjust {
     pub on_app_exit: OnAppExit,
 }
 
+/// One reversible power-plan change: GUIDs are the identity (plan 6.6).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PowerPlanAdjust {
+    pub previous: String,
+    pub applied: String,
+    pub on_app_exit: OnAppExit,
+}
+
 /// Closed catalog of reversible changes. New kinds (power plan) append here
 /// without breaking the schema; `kind` is the discriminator.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -52,19 +80,30 @@ pub struct ProcessAdjust {
 pub enum SessionChange {
     EfficiencyMode(ProcessAdjust),
     LowPriority(ProcessAdjust),
+    PowerPlan(PowerPlanAdjust),
 }
 
 impl SessionChange {
-    pub fn process(&self) -> &ProcessAdjust {
+    /// The process adjustment, when this change belongs to one process.
+    pub fn process(&self) -> Option<&ProcessAdjust> {
         match self {
-            SessionChange::EfficiencyMode(adjust) | SessionChange::LowPriority(adjust) => adjust,
+            SessionChange::EfficiencyMode(adjust) | SessionChange::LowPriority(adjust) => {
+                Some(adjust)
+            }
+            SessionChange::PowerPlan(_) => None,
         }
+    }
+
+    /// Owning process id, when the change has one.
+    pub fn pid(&self) -> Option<u32> {
+        self.process().map(|adjust| adjust.pid)
     }
 
     pub fn kind(&self) -> &'static str {
         match self {
             SessionChange::EfficiencyMode(_) => "efficiency_mode",
             SessionChange::LowPriority(_) => "low_priority",
+            SessionChange::PowerPlan(_) => "power_plan",
         }
     }
 }
@@ -85,9 +124,14 @@ pub struct SessionManifest {
 impl SessionManifest {
     /// True when the manifest stores an adjustment for that process.
     pub fn has_pid(&self, pid: u32) -> bool {
+        self.changes.iter().any(|change| change.pid() == Some(pid))
+    }
+
+    /// True when the manifest stores a power-plan change.
+    pub fn has_power_plan(&self) -> bool {
         self.changes
             .iter()
-            .any(|change| change.process().pid == pid)
+            .any(|change| matches!(change, SessionChange::PowerPlan(_)))
     }
 
     /// Rejects a manifest the restorer cannot trust. A corrupt or
@@ -101,6 +145,13 @@ impl SessionManifest {
         }
         if self.changes.is_empty() {
             return Err("manifiesto sin cambios");
+        }
+        for change in &self.changes {
+            if let SessionChange::PowerPlan(adjust) = change {
+                if !is_valid_guid(&adjust.previous) || !is_valid_guid(&adjust.applied) {
+                    return Err("manifiesto con un GUID de plan no válido");
+                }
+            }
         }
         Ok(())
     }
@@ -180,5 +231,55 @@ mod tests {
             changes: Vec::new(),
         };
         assert!(manifest.validate().is_err());
+    }
+
+    fn power_manifest(previous: &str, applied: &str) -> SessionManifest {
+        SessionManifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: String::from("20261210-101403-bbbb"),
+            preset: String::from("custom"),
+            started_at: String::from("2026-12-10T10:14:03-03:00"),
+            expires_at: None,
+            changes: vec![SessionChange::PowerPlan(PowerPlanAdjust {
+                previous: previous.into(),
+                applied: applied.into(),
+                on_app_exit: OnAppExit::Restore,
+            })],
+        }
+    }
+
+    #[test]
+    fn a_power_plan_change_round_trips_flat_and_validates() {
+        let other = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+        let manifest = power_manifest(BALANCED_GUID, other);
+        let json = serde_json::to_string(&manifest).unwrap();
+        assert!(json.contains("\"kind\":\"power_plan\""));
+        assert!(json.contains(&format!("\"previous\":\"{BALANCED_GUID}\"")));
+        assert_eq!(
+            serde_json::from_str::<SessionManifest>(&json).unwrap(),
+            manifest
+        );
+        assert!(manifest.validate().is_ok());
+        assert!(manifest.has_power_plan());
+        assert!(!manifest.has_pid(4120));
+        assert_eq!(manifest.changes[0].pid(), None);
+    }
+
+    #[test]
+    fn a_power_plan_with_a_bad_guid_is_not_restorable() {
+        let manifest = power_manifest("no-es-un-guid", BALANCED_GUID);
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn guid_validation_accepts_braces_and_uppercase() {
+        assert!(is_valid_guid("8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C"));
+        assert!(is_valid_guid("{8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c}"));
+        assert!(!is_valid_guid("8c5e7fda-e8bf-4a96-9a85"));
+        assert!(!is_valid_guid("zzzzzzzz-e8bf-4a96-9a85-a6e23a8c635c"));
+        assert_eq!(
+            normalize_guid(" {8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C} "),
+            "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+        );
     }
 }

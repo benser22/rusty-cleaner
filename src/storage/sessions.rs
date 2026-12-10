@@ -108,6 +108,20 @@ pub fn for_pid(dir: &Path, pid: u32) -> Result<Vec<(PathBuf, SessionManifest)>, 
     Ok(found)
 }
 
+/// Newest manifests that store a power-plan change, newest first.
+/// Corrupt files are skipped with a warning, never deleted and never applied.
+pub fn for_power_plan(dir: &Path) -> Result<Vec<(PathBuf, SessionManifest)>, SessionError> {
+    let mut found = Vec::new();
+    for path in list(dir)?.into_iter().rev() {
+        match load(&path) {
+            Ok(manifest) if manifest.has_power_plan() => found.push((path, manifest)),
+            Ok(_) => {}
+            Err(error) => eprintln!("aviso: se conserva {} sin aplicar: {error}", path.display()),
+        }
+    }
+    Ok(found)
+}
+
 /// Every readable manifest, oldest first. Used by the read-only session
 /// panel; a corrupt file is skipped with a warning and left untouched.
 pub fn load_all(dir: &Path) -> Vec<(PathBuf, SessionManifest)> {
@@ -238,6 +252,25 @@ mod tests {
         remove(&path).unwrap();
         assert!(!path.exists());
         assert!(list(tmp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn for_power_plan_returns_only_power_manifests_newest_first() {
+        use crate::domain::session::{OnAppExit, PowerPlanAdjust};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut power = manifest("20261209-101403-aaaa", 10);
+        power.changes = vec![SessionChange::PowerPlan(PowerPlanAdjust {
+            previous: "381b4222-f694-41f0-9685-ff5bb260df2e".into(),
+            applied: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into(),
+            on_app_exit: OnAppExit::Restore,
+        })];
+        save(tmp.path(), &power).unwrap();
+        save(tmp.path(), &manifest("20261209-101500-bbbb", 20)).unwrap();
+        fs::write(tmp.path().join("20261209-101600-cccc.json"), "{ roto").unwrap();
+
+        let found = for_power_plan(tmp.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.session_id, "20261209-101403-aaaa");
     }
 
     #[test]

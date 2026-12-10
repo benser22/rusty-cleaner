@@ -25,10 +25,13 @@ const HISTORY_LIMIT: usize = 10;
 /// One reversible change inside a session summary (read-only panel).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChangeSummary {
-    pub pid: u32,
+    /// `None` for the power plan, which belongs to no process.
+    pub pid: Option<u32>,
     pub name: String,
-    /// `efficiency_mode` or `low_priority` (see `SessionChange::kind`).
+    /// `efficiency_mode`, `low_priority` or `power_plan`.
     pub kind: &'static str,
+    /// Extra identity for non-process changes (previous → applied GUIDs).
+    pub detail: String,
 }
 
 /// Read-only view of one stored session manifest.
@@ -49,10 +52,29 @@ impl SessionSummary {
             changes: manifest
                 .changes
                 .iter()
-                .map(|change| SessionChangeSummary {
-                    pid: change.process().pid,
-                    name: change.process().name.clone(),
-                    kind: change.kind(),
+                .map(|change| match change.process() {
+                    Some(adjust) => SessionChangeSummary {
+                        pid: Some(adjust.pid),
+                        name: adjust.name.clone(),
+                        kind: change.kind(),
+                        detail: String::new(),
+                    },
+                    None => match change {
+                        crate::domain::session::SessionChange::PowerPlan(adjust) => {
+                            SessionChangeSummary {
+                                pid: None,
+                                name: String::from("Plan de energía"),
+                                kind: change.kind(),
+                                detail: format!("{} → {}", adjust.previous, adjust.applied),
+                            }
+                        }
+                        _ => SessionChangeSummary {
+                            pid: None,
+                            name: String::new(),
+                            kind: change.kind(),
+                            detail: String::new(),
+                        },
+                    },
                 })
                 .collect(),
         }
@@ -324,7 +346,7 @@ mod tests {
         assert_eq!(summary.session_id, "20261210-101403-aaaa");
         assert_eq!(summary.started_at, "2026-12-10T10:14:03-03:00");
         assert_eq!(summary.changes.len(), 1);
-        assert_eq!(summary.changes[0].pid, 4120);
+        assert_eq!(summary.changes[0].pid, Some(4120));
         assert_eq!(summary.changes[0].name, "slack.exe");
         assert_eq!(summary.changes[0].kind, "efficiency_mode");
     }

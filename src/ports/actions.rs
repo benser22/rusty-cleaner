@@ -1,6 +1,6 @@
-//! Action port: the two reversible service stops of the MVP (WSL2 and
-//! Docker). Everything here is explicit, confirmed upstream and verified
-//! after execution. No other action ships yet (plan section 9, Fase 4 MVP).
+//! Action ports: process adjustments, app closes, service stops and the
+//! power plan. Everything here is explicit, confirmed upstream and verified
+//! after execution (plan section 6).
 #![allow(unsafe_code)]
 
 use crate::domain::resources::ExternalContext;
@@ -112,6 +112,100 @@ pub trait ExternalControl {
     /// `docker desktop stop`: stops the engine and containers. Images
     /// and volumes persist.
     fn stop_docker(&self) -> Result<(), ActionError>;
+}
+
+/// One Windows power plan, as `powercfg` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPlanInfo {
+    /// Canonical lowercase GUID: the identity used to restore (plan 6.6).
+    pub guid: String,
+    /// Localized display name, when `powercfg` reported one.
+    pub name: String,
+    pub active: bool,
+}
+
+/// Read/activate the active power plan (A2). Reads may run any time;
+/// `set_active` is explicit and runs only after confirmation.
+pub trait PowerPlanControl {
+    fn active_plan(&self) -> Result<PowerPlanInfo, ActionError>;
+    fn list_plans(&self) -> Result<Vec<PowerPlanInfo>, ActionError>;
+    fn set_active(&self, guid: &str) -> Result<(), ActionError>;
+}
+
+/// Windows adapter of the power-plan port, over `powercfg` (no shell, fixed
+/// arguments; the GUID is validated before it reaches the command, S11).
+pub struct WindowsPowerPlanControl;
+
+impl PowerPlanControl for WindowsPowerPlanControl {
+    fn active_plan(&self) -> Result<PowerPlanInfo, ActionError> {
+        let text = run_capture("powercfg", &["/getactivescheme"])?;
+        parse_active_plan(&text)
+    }
+
+    fn list_plans(&self) -> Result<Vec<PowerPlanInfo>, ActionError> {
+        let text = run_capture("powercfg", &["/list"])?;
+        Ok(parse_plan_list(&text))
+    }
+
+    fn set_active(&self, guid: &str) -> Result<(), ActionError> {
+        use crate::domain::session::{is_valid_guid, normalize_guid};
+        let guid = normalize_guid(guid);
+        if !is_valid_guid(&guid) {
+            return Err(ActionError::Failed(format!(
+                "GUID de plan no válido: {guid}"
+            )));
+        }
+        run_capture("powercfg", &["/setactive", &guid])
+            .map(|_| ())
+            .map_err(|error| {
+                ActionError::Failed(format!("powercfg no pudo activar el plan {guid}: {error}"))
+            })
+    }
+}
+
+/// First GUID-shaped token of a `powercfg` line, normalized.
+fn find_guid(text: &str) -> Option<String> {
+    use crate::domain::session::{is_valid_guid, normalize_guid};
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        is_valid_guid(token).then(|| normalize_guid(token))
+    })
+}
+
+/// Display name inside the first `(...)` of a `powercfg` line, if any.
+fn name_in_parens(text: &str) -> String {
+    let Some(start) = text.find('(') else {
+        return String::new();
+    };
+    let Some(end) = text[start..].find(')') else {
+        return String::new();
+    };
+    text[start + 1..start + end].trim().to_owned()
+}
+
+/// Parses `/getactivescheme` output (Spanish and English layouts).
+pub fn parse_active_plan(text: &str) -> Result<PowerPlanInfo, ActionError> {
+    let guid = find_guid(text)
+        .ok_or_else(|| ActionError::Failed(String::from("powercfg no informó el plan activo")))?;
+    Ok(PowerPlanInfo {
+        guid,
+        name: name_in_parens(text),
+        active: true,
+    })
+}
+
+/// Parses `/list` output: one plan per line, `*` marks the active one.
+pub fn parse_plan_list(text: &str) -> Vec<PowerPlanInfo> {
+    text.lines()
+        .filter_map(|line| {
+            let guid = find_guid(line)?;
+            Some(PowerPlanInfo {
+                guid,
+                name: name_in_parens(line),
+                active: line.trim_end().ends_with('*'),
+            })
+        })
+        .collect()
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -502,7 +596,7 @@ impl AppControl for WindowsAppControl {
     }
 }
 
-fn run(program: &str, args: &[&str], ok_message: &str) -> Result<(), ActionError> {
+fn run_capture(program: &str, args: &[&str]) -> Result<String, ActionError> {
     use std::process::Stdio;
     let output = std::process::Command::new(program)
         .args(args)
@@ -511,9 +605,12 @@ fn run(program: &str, args: &[&str], ok_message: &str) -> Result<(), ActionError
         .output()
         .map_err(|error| ActionError::Failed(error.to_string()))?;
     if !output.status.success() {
-        // `wsl --shutdown` answers in UTF-16; `docker` in UTF-8.
-        let text = decode_output(&output.stdout)
-            .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned());
+        let text = decode_capture(&output.stdout);
+        let text = if text.trim().is_empty() {
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        } else {
+            text
+        };
         let reason = text.trim();
         return Err(ActionError::Failed(if reason.is_empty() {
             format!("código de salida {:?}", output.status.code())
@@ -521,8 +618,22 @@ fn run(program: &str, args: &[&str], ok_message: &str) -> Result<(), ActionError
             reason.to_owned()
         }));
     }
+    Ok(decode_capture(&output.stdout))
+}
+
+/// `powercfg`/docker answer single-byte text; `wsl` answers UTF-16LE, whose
+/// NUL bytes give it away. Only the latter goes through the UTF-16 path.
+fn decode_capture(bytes: &[u8]) -> String {
+    if bytes.contains(&0) {
+        decode_output(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn run(program: &str, args: &[&str], ok_message: &str) -> Result<(), ActionError> {
     let _ = ok_message;
-    Ok(())
+    run_capture(program, args).map(|_| ())
 }
 
 /// `wsl -l` answers UTF-16LE even for errors; `docker` answers UTF-8, which
@@ -662,6 +773,56 @@ mod tests {
         assert_eq!(control.read_state(&target).unwrap(), prior);
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn parse_active_plan_reads_the_spanish_and_english_layouts() {
+        let spanish = parse_active_plan(
+            "GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado)",
+        )
+        .unwrap();
+        assert_eq!(spanish.guid, "381b4222-f694-41f0-9685-ff5bb260df2e");
+        assert_eq!(spanish.name, "Equilibrado");
+        assert!(spanish.active);
+
+        let english = parse_active_plan(
+            "Power Scheme GUID: 8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C  (High performance)",
+        )
+        .unwrap();
+        assert_eq!(english.guid, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
+        assert_eq!(english.name, "High performance");
+
+        assert!(parse_active_plan("sin ningún GUID aquí").is_err());
+    }
+
+    #[test]
+    fn parse_plan_list_marks_only_the_starred_plan_active() {
+        let text = "Combinaciones de energía existentes (* activas)\n\
+            ------------------------------------------------\n\
+            GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\n\
+            GUID de plan de energía: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (Alto rendimiento)";
+        let plans = parse_plan_list(text);
+        assert_eq!(plans.len(), 2);
+        assert!(plans[0].active);
+        assert_eq!(plans[0].name, "Equilibrado");
+        assert!(!plans[1].active);
+        assert_eq!(plans[1].guid, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
+    }
+
+    #[test]
+    fn set_active_refuses_an_invalid_guid_without_running_powercfg() {
+        let control = WindowsPowerPlanControl;
+        let error = control.set_active("no es un guid").unwrap_err();
+        assert!(error.to_string().contains("no válido"), "{error}");
+    }
+
+    #[test]
+    fn the_active_power_plan_is_readable() {
+        use crate::domain::session::is_valid_guid;
+        let control = WindowsPowerPlanControl;
+        let plan = control.active_plan().unwrap();
+        assert!(is_valid_guid(&plan.guid), "{}", plan.guid);
+        assert!(plan.active);
     }
 
     #[test]

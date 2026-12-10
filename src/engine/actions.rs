@@ -5,8 +5,8 @@
 use crate::domain::audit::CloseResult;
 use crate::domain::resources::ExternalContext;
 use crate::ports::actions::{
-    validate_stop, verify_stopped, ActionError, AppControl, ExternalControl, PriorState,
-    ProcessControl, ProcessTarget,
+    validate_stop, verify_stopped, ActionError, AppControl, ExternalControl, PowerPlanControl,
+    PowerPlanInfo, PriorState, ProcessControl, ProcessTarget,
 };
 use std::time::Duration;
 
@@ -15,6 +15,91 @@ use std::time::Duration;
 pub struct ActionOutcome {
     pub ok: bool,
     pub message: String,
+}
+
+/// Outcome of changing the active power plan (A2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPlanOutcome {
+    pub ok: bool,
+    pub message: String,
+    /// Plan active before the attempt, so the caller can open a session.
+    pub previous: Option<PowerPlanInfo>,
+    /// Normalized GUID asked for, once it was accepted as applicable.
+    pub applied_guid: Option<String>,
+    /// False when the asked plan was already active: no session opens.
+    pub changed: bool,
+}
+
+/// Cambiar el plan de energía (A2): read before writing (S7), refuse a plan
+/// that no longer exists instead of inventing a GUID (section 6.7), apply
+/// once and verify by reading again.
+pub fn set_power_plan(
+    control: &dyn PowerPlanControl,
+    target_guid: &str,
+    confirmed: bool,
+) -> PowerPlanOutcome {
+    use crate::domain::session::{is_valid_guid, normalize_guid};
+    let fail = |message: String, previous: Option<PowerPlanInfo>| PowerPlanOutcome {
+        ok: false,
+        message,
+        previous,
+        applied_guid: None,
+        changed: false,
+    };
+    if !confirmed {
+        return fail(ActionError::NotConfirmed.to_string(), None);
+    }
+    let target = normalize_guid(target_guid);
+    if !is_valid_guid(&target) {
+        return fail(format!("GUID de plan no válido: {target_guid}"), None);
+    }
+    let previous = match control.active_plan() {
+        Ok(plan) => plan,
+        Err(error) => return fail(error.to_string(), None),
+    };
+    if previous.guid == target {
+        return PowerPlanOutcome {
+            ok: true,
+            message: String::from("ese plan ya está activo: no se hizo nada."),
+            previous: Some(previous),
+            applied_guid: Some(target),
+            changed: false,
+        };
+    }
+    match control.list_plans() {
+        Ok(plans) if !plans.is_empty() && !plans.iter().any(|plan| plan.guid == target) => {
+            return fail(
+                String::from("ese plan ya no existe en este equipo: no se inventa un GUID."),
+                Some(previous),
+            );
+        }
+        Ok(_) => {}
+        Err(error) => return fail(error.to_string(), Some(previous)),
+    }
+    if let Err(error) = control.set_active(&target) {
+        return fail(error.to_string(), Some(previous));
+    }
+    match control.active_plan() {
+        Ok(now) if now.guid == target => PowerPlanOutcome {
+            ok: true,
+            message: format!(
+                "plan activo: {}. Cambia frecuencia, consumo y calor; no es un «boost». Se restaura desde la sesión.",
+                if now.name.is_empty() { target.clone() } else { now.name.clone() }
+            ),
+            previous: Some(previous),
+            applied_guid: Some(target),
+            changed: true,
+        },
+        Ok(_) => {
+            // Not confirmed: put the previous plan back before reporting.
+            let _ = control.set_active(&previous.guid);
+            fail(
+                String::from("el cambio de plan no se confirmó; se restaura el previo"),
+                Some(previous),
+            )
+        }
+        Err(error) => fail(error.to_string(), Some(previous)),
+    }
 }
 
 /// Detener WSL2: A2. Requires the external context seen by the
@@ -963,5 +1048,104 @@ mod tests {
         app.force_denied = true;
         let outcome = force_close_app(&process, &app, &FakeProcessControl::target(), true);
         assert_eq!(outcome.result, CloseResult::Denied);
+    }
+
+    /// Fake power-plan port: the active GUID lives in a cell so apply and
+    /// verify can be tested without touching the real plan.
+    struct FakePowerPlanControl {
+        active: std::cell::RefCell<PowerPlanInfo>,
+        plans: Vec<PowerPlanInfo>,
+        set_calls: std::cell::Cell<u32>,
+        /// `set_active` succeeds but the plan does not actually change.
+        stuck: bool,
+    }
+
+    impl FakePowerPlanControl {
+        fn new(active_guid: &str) -> Self {
+            let info = |guid: &str| PowerPlanInfo {
+                guid: guid.into(),
+                name: String::new(),
+                active: guid == active_guid,
+            };
+            FakePowerPlanControl {
+                active: std::cell::RefCell::new(info(active_guid)),
+                plans: vec![info(BALANCED), info(HIGH_PERF)],
+                set_calls: std::cell::Cell::new(0),
+                stuck: false,
+            }
+        }
+    }
+
+    impl PowerPlanControl for FakePowerPlanControl {
+        fn active_plan(&self) -> Result<PowerPlanInfo, ActionError> {
+            Ok(self.active.borrow().clone())
+        }
+
+        fn list_plans(&self) -> Result<Vec<PowerPlanInfo>, ActionError> {
+            Ok(self.plans.clone())
+        }
+
+        fn set_active(&self, guid: &str) -> Result<(), ActionError> {
+            self.set_calls.set(self.set_calls.get() + 1);
+            if !self.stuck {
+                self.active.borrow_mut().guid = guid.into();
+            }
+            Ok(())
+        }
+    }
+
+    const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+    #[test]
+    fn power_plan_needs_confirmation_and_a_valid_guid() {
+        let control = FakePowerPlanControl::new(BALANCED);
+        let denied = set_power_plan(&control, HIGH_PERF, false);
+        assert!(!denied.ok);
+        assert_eq!(control.set_calls.get(), 0);
+
+        let invalid = set_power_plan(&control, "no-es-un-guid", true);
+        assert!(!invalid.ok);
+        assert_eq!(control.set_calls.get(), 0);
+    }
+
+    #[test]
+    fn power_plan_applies_verifies_and_reports_the_previous_guid() {
+        let control = FakePowerPlanControl::new(BALANCED);
+        let outcome = set_power_plan(&control, HIGH_PERF, true);
+        assert!(outcome.ok, "{}", outcome.message);
+        assert!(outcome.changed);
+        assert_eq!(outcome.applied_guid.as_deref(), Some(HIGH_PERF));
+        assert_eq!(outcome.previous.unwrap().guid, BALANCED);
+        assert_eq!(control.active.borrow().guid, HIGH_PERF);
+    }
+
+    #[test]
+    fn an_already_active_plan_opens_no_session() {
+        let control = FakePowerPlanControl::new(BALANCED);
+        let outcome = set_power_plan(&control, BALANCED, true);
+        assert!(outcome.ok);
+        assert!(!outcome.changed);
+        assert_eq!(control.set_calls.get(), 0);
+    }
+
+    #[test]
+    fn a_missing_plan_is_refused_without_inventing_a_guid() {
+        let control = FakePowerPlanControl::new(BALANCED);
+        let outcome = set_power_plan(&control, "a1841308-3541-4fab-bc81-f71556f20b4a", true);
+        assert!(!outcome.ok);
+        assert_eq!(control.set_calls.get(), 0);
+        assert_eq!(control.active.borrow().guid, BALANCED);
+    }
+
+    #[test]
+    fn an_unconfirmed_change_rolls_back_to_the_previous_plan() {
+        let mut control = FakePowerPlanControl::new(BALANCED);
+        control.stuck = true;
+        let outcome = set_power_plan(&control, HIGH_PERF, true);
+        assert!(!outcome.ok);
+        assert!(outcome.previous.is_some());
+        // One apply attempt plus the rollback to the previous plan.
+        assert_eq!(control.set_calls.get(), 2);
     }
 }

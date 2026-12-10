@@ -3,10 +3,12 @@
 //! state the user changed outside the app. Pure except for the injected port.
 
 use crate::domain::session::{
-    ProcessAdjust, SessionChange, SessionManifest, BELOW_NORMAL_PRIORITY_CLASS,
-    THROTTLING_CONTROL_ON, THROTTLING_STATE_ON,
+    normalize_guid, OnAppExit, PowerPlanAdjust, ProcessAdjust, SessionChange, SessionManifest,
+    BALANCED_GUID, BELOW_NORMAL_PRIORITY_CLASS, THROTTLING_CONTROL_ON, THROTTLING_STATE_ON,
 };
-use crate::ports::actions::{ActionError, PriorState, ProcessControl, ProcessTarget};
+use crate::ports::actions::{
+    ActionError, PowerPlanControl, PriorState, ProcessControl, ProcessTarget,
+};
 
 /// Builds the manifest entry after an A1 adjustment was applied and verified.
 pub fn change_from_adjust(
@@ -46,6 +48,15 @@ pub fn change_from_adjust(
     }
 }
 
+/// Builds the manifest entry after a power-plan change was applied.
+pub fn power_change(previous: &str, applied: &str) -> SessionChange {
+    SessionChange::PowerPlan(PowerPlanAdjust {
+        previous: normalize_guid(previous),
+        applied: normalize_guid(applied),
+        on_app_exit: OnAppExit::Restore,
+    })
+}
+
 /// Previous state as the port needs it.
 pub fn prior_state(adjust: &ProcessAdjust) -> PriorState {
     PriorState {
@@ -78,7 +89,8 @@ pub enum ChangeStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeReport {
-    pub pid: u32,
+    /// `None` for the power plan, which belongs to no process.
+    pub pid: Option<u32>,
     pub name: String,
     pub status: ChangeStatus,
 }
@@ -131,20 +143,33 @@ impl RestoreReport {
     }
 }
 
-/// Restores every change of the manifest in reverse order. Idempotent:
-/// restoring an already restored state does nothing and is not an error.
-pub fn restore(control: &dyn ProcessControl, manifest: &SessionManifest) -> RestoreReport {
+/// Restores every change of the manifest in reverse order (processes
+/// first, then the power plan, when the plan was recorded first).
+/// Idempotent: restoring an already restored state does nothing and is
+/// not an error.
+pub fn restore(
+    control: &dyn ProcessControl,
+    power: &dyn PowerPlanControl,
+    manifest: &SessionManifest,
+) -> RestoreReport {
     let mut report = RestoreReport::default();
     for change in manifest.changes.iter().rev() {
-        report.changes.push(restore_change(control, change));
+        report.changes.push(restore_change(control, power, change));
     }
     report
 }
 
-fn restore_change(control: &dyn ProcessControl, change: &SessionChange) -> ChangeReport {
-    let adjust = change.process();
+fn restore_change(
+    control: &dyn ProcessControl,
+    power: &dyn PowerPlanControl,
+    change: &SessionChange,
+) -> ChangeReport {
+    let adjust = match change {
+        SessionChange::PowerPlan(adjust) => return restore_power_plan(power, adjust),
+        SessionChange::EfficiencyMode(adjust) | SessionChange::LowPriority(adjust) => adjust,
+    };
     let report = |status| ChangeReport {
-        pid: adjust.pid,
+        pid: Some(adjust.pid),
         name: adjust.name.clone(),
         status,
     };
@@ -181,6 +206,52 @@ fn restore_change(control: &dyn ProcessControl, change: &SessionChange) -> Chang
             Err(error) => report(ChangeStatus::Failed(error.to_string())),
         },
         Err(ActionError::Expired) => report(ChangeStatus::Expired),
+        Err(error) => report(ChangeStatus::Failed(error.to_string())),
+    }
+}
+
+/// Restores the previous plan by GUID (plan section 6.6): idempotent,
+/// never overwrites a plan the user changed outside the app, and never
+/// invents a GUID when the previous plan is gone.
+fn restore_power_plan(power: &dyn PowerPlanControl, adjust: &PowerPlanAdjust) -> ChangeReport {
+    let previous = normalize_guid(&adjust.previous);
+    let applied = normalize_guid(&adjust.applied);
+    let report = |status| ChangeReport {
+        pid: None,
+        name: String::from("Plan de energía"),
+        status,
+    };
+    let active = match power.active_plan() {
+        Ok(plan) => normalize_guid(&plan.guid),
+        Err(error) => return report(ChangeStatus::Failed(error.to_string())),
+    };
+    if active == previous {
+        return report(ChangeStatus::Restored);
+    }
+    if active != applied {
+        return report(ChangeStatus::ExternalChange);
+    }
+    match power.list_plans() {
+        Ok(plans)
+            if !plans
+                .iter()
+                .any(|plan| normalize_guid(&plan.guid) == previous) =>
+        {
+            return report(ChangeStatus::Failed(format!(
+                "el plan previo ya no existe: elige Equilibrado ({BALANCED_GUID}) a mano"
+            )));
+        }
+        Ok(_) => {}
+        Err(error) => return report(ChangeStatus::Failed(error.to_string())),
+    }
+    if let Err(error) = power.set_active(&previous) {
+        return report(ChangeStatus::Failed(error.to_string()));
+    }
+    match power.active_plan() {
+        Ok(plan) if normalize_guid(&plan.guid) == previous => report(ChangeStatus::Restored),
+        Ok(_) => report(ChangeStatus::Failed(String::from(
+            "no se pudo confirmar la restauración del plan",
+        ))),
         Err(error) => report(ChangeStatus::Failed(error.to_string())),
     }
 }
@@ -278,6 +349,61 @@ mod tests {
         }
     }
 
+    /// Fake power-plan port for the session restore tests.
+    struct FakePowerPlanControl {
+        active: std::cell::RefCell<String>,
+        plans: Vec<String>,
+        set_calls: std::cell::Cell<u32>,
+    }
+
+    impl FakePowerPlanControl {
+        fn new(active: &str, plans: &[&str]) -> Self {
+            FakePowerPlanControl {
+                active: std::cell::RefCell::new(active.into()),
+                plans: plans.iter().map(|guid| (*guid).into()).collect(),
+                set_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl PowerPlanControl for FakePowerPlanControl {
+        fn active_plan(&self) -> Result<crate::ports::actions::PowerPlanInfo, ActionError> {
+            Ok(crate::ports::actions::PowerPlanInfo {
+                guid: self.active.borrow().clone(),
+                name: String::new(),
+                active: true,
+            })
+        }
+
+        fn list_plans(&self) -> Result<Vec<crate::ports::actions::PowerPlanInfo>, ActionError> {
+            Ok(self
+                .plans
+                .iter()
+                .map(|guid| crate::ports::actions::PowerPlanInfo {
+                    guid: guid.clone(),
+                    name: String::new(),
+                    active: *guid == *self.active.borrow(),
+                })
+                .collect())
+        }
+
+        fn set_active(&self, guid: &str) -> Result<(), ActionError> {
+            self.set_calls.set(self.set_calls.get() + 1);
+            *self.active.borrow_mut() = guid.into();
+            Ok(())
+        }
+    }
+
+    const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+    const SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+
+    /// Process-only restore with an inert power fake (existing tests).
+    fn restore_default(control: &FakeControl, manifest: &SessionManifest) -> RestoreReport {
+        let power = FakePowerPlanControl::new(BALANCED, &[BALANCED, HIGH_PERF]);
+        restore(control, &power, manifest)
+    }
+
     fn adjust(pid: u32, previous: u32, applied: u32) -> ProcessAdjust {
         ProcessAdjust {
             pid,
@@ -322,7 +448,7 @@ mod tests {
         let a = adjust(10, 32, BELOW_NORMAL_PRIORITY_CLASS);
         let b = adjust(20, 32, BELOW_NORMAL_PRIORITY_CLASS);
         let control = FakeControl::new(&[(10, applied()), (20, applied())]);
-        let report = restore(
+        let report = restore_default(
             &control,
             &manifest(vec![
                 SessionChange::EfficiencyMode(a),
@@ -337,7 +463,7 @@ mod tests {
     #[test]
     fn an_expired_process_is_not_an_error() {
         let control = FakeControl::new(&[]);
-        let report = restore(
+        let report = restore_default(
             &control,
             &manifest(vec![SessionChange::EfficiencyMode(adjust(
                 10,
@@ -357,7 +483,7 @@ mod tests {
             throttle_state: 0,
         };
         let control = FakeControl::new(&[(10, user_state)]);
-        let report = restore(
+        let report = restore_default(
             &control,
             &manifest(vec![SessionChange::EfficiencyMode(adjust(
                 10,
@@ -383,7 +509,7 @@ mod tests {
             throttle_state: 0,
         };
         let control = FakeControl::new(&[(10, prior)]);
-        let report = restore(
+        let report = restore_default(
             &control,
             &manifest(vec![SessionChange::EfficiencyMode(adjust(
                 10,
@@ -400,7 +526,7 @@ mod tests {
     fn a_failed_restore_keeps_the_manifest_for_retry() {
         let mut control = FakeControl::new(&[(10, applied())]);
         control.fail_restore = true;
-        let report = restore(
+        let report = restore_default(
             &control,
             &manifest(vec![SessionChange::EfficiencyMode(adjust(
                 10,
@@ -410,6 +536,80 @@ mod tests {
         );
         assert_eq!(report.failed(), 1);
         assert!(report.needs_retry());
+    }
+
+    #[test]
+    fn the_power_change_keeps_both_guids_lowercased() {
+        let change = power_change(BALANCED, "8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C");
+        assert_eq!(change.kind(), "power_plan");
+        if let SessionChange::PowerPlan(adjust) = &change {
+            assert_eq!(adjust.previous, BALANCED);
+            assert_eq!(adjust.applied, HIGH_PERF);
+        } else {
+            panic!("expected a power plan change");
+        }
+    }
+
+    #[test]
+    fn power_plan_restores_by_guid_and_is_idempotent() {
+        let control = FakeControl::new(&[]);
+        let power = FakePowerPlanControl::new(HIGH_PERF, &[BALANCED, HIGH_PERF]);
+        let manifest = manifest(vec![power_change(BALANCED, HIGH_PERF)]);
+        let report = restore(&control, &power, &manifest);
+        assert_eq!(report.restored(), 1);
+        assert_eq!(*power.active.borrow(), BALANCED);
+        assert_eq!(power.set_calls.get(), 1);
+        assert_eq!(report.changes[0].pid, None);
+
+        let again = restore(&control, &power, &manifest);
+        assert_eq!(again.restored(), 1);
+        assert_eq!(power.set_calls.get(), 1);
+    }
+
+    #[test]
+    fn a_power_plan_changed_outside_the_app_is_not_overwritten() {
+        let control = FakeControl::new(&[]);
+        let power = FakePowerPlanControl::new(SAVER, &[BALANCED, HIGH_PERF, SAVER]);
+        let report = restore(
+            &control,
+            &power,
+            &manifest(vec![power_change(BALANCED, HIGH_PERF)]),
+        );
+        assert_eq!(report.external(), 1);
+        assert_eq!(*power.active.borrow(), SAVER);
+        assert_eq!(power.set_calls.get(), 0);
+    }
+
+    #[test]
+    fn a_gone_previous_plan_fails_without_inventing_a_guid() {
+        let control = FakeControl::new(&[]);
+        let power = FakePowerPlanControl::new(HIGH_PERF, &[HIGH_PERF]);
+        let report = restore(
+            &control,
+            &power,
+            &manifest(vec![power_change(BALANCED, HIGH_PERF)]),
+        );
+        assert_eq!(report.failed(), 1);
+        assert!(report.needs_retry());
+        assert_eq!(*power.active.borrow(), HIGH_PERF);
+        match &report.changes[0].status {
+            ChangeStatus::Failed(reason) => assert!(reason.contains("Equilibrado"), "{reason}"),
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_mixed_manifest_restores_processes_before_the_power_plan() {
+        let control = FakeControl::new(&[(10, applied())]);
+        let power = FakePowerPlanControl::new(HIGH_PERF, &[BALANCED, HIGH_PERF]);
+        let manifest = manifest(vec![
+            power_change(BALANCED, HIGH_PERF),
+            SessionChange::EfficiencyMode(adjust(10, 32, BELOW_NORMAL_PRIORITY_CLASS)),
+        ]);
+        let report = restore(&control, &power, &manifest);
+        assert_eq!(report.restored(), 2);
+        assert_eq!(report.changes[0].pid, Some(10));
+        assert_eq!(report.changes[1].name, "Plan de energía");
     }
 
     #[test]
@@ -428,7 +628,7 @@ mod tests {
             throttle_state: 0,
         };
         let change = change_from_adjust(&target, &prior, true);
-        let stored = change.process();
+        let stored = change.process().unwrap();
         assert_eq!(stored.pid, 10);
         assert_eq!(stored.start_time, 1_010);
         assert_eq!(stored.previous_priority, 32);
@@ -438,7 +638,7 @@ mod tests {
 
         let priority_only = change_from_adjust(&target, &prior, false);
         assert_eq!(
-            priority_only.process().applied_throttling,
+            priority_only.process().unwrap().applied_throttling,
             stored.previous_throttling
         );
     }

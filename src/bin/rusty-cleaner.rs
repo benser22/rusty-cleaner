@@ -66,6 +66,23 @@ fn main() {
                     },
                 ));
             }
+            rusty_cleaner::cli::args::ResourcesAction::PowerPlan {
+                guid,
+                list,
+                restore,
+                yes,
+                json,
+            } => {
+                std::process::exit(commands::resources::run_power_plan(
+                    &commands::resources::PowerPlanOptions {
+                        guid,
+                        list,
+                        restore,
+                        yes,
+                        json,
+                    },
+                ));
+            }
             rusty_cleaner::cli::args::ResourcesAction::Close { pid, yes, json } => {
                 std::process::exit(commands::resources::run_close(
                     &commands::resources::CloseOptions { pid, yes, json },
