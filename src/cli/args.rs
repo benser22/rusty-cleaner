@@ -220,6 +220,24 @@ pub enum ResourcesAction {
         #[arg(long)]
         json: bool,
     },
+    /// Efficiency mode or only low priority on one process (A1: needs
+    /// --yes after seeing the plan); --restore undoes it
+    Efficiency {
+        /// Process id (see `resources processes`)
+        #[arg(value_name = "PID")]
+        pid: u32,
+        /// Only below-normal priority, throttling untouched
+        #[arg(long)]
+        priority_only: bool,
+        /// Restore the previous priority and throttling
+        #[arg(long)]
+        restore: bool,
+        /// Confirm the action (without it, only the plan is printed)
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Read-only list of running processes by memory or CPU
     Processes {
         /// Sort key

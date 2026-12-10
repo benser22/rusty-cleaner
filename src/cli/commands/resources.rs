@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::domain::resources::{Pressure, PressureLevel, ProcessGroup, Snapshot};
+use crate::domain::session::{SessionManifest, SCHEMA_VERSION};
 use crate::engine::monitor;
 use crate::ports::system::{SystemError, SystemProbe, WindowsProbe};
+use crate::storage::sessions as session_store;
 
 pub struct StatusOptions {
     /// Seconds between samples.
@@ -320,6 +322,321 @@ pub fn run_processes(options: &ProcessesOptions) -> i32 {
     }
     let _ = std::io::stdout().flush();
     0
+}
+
+pub struct EfficiencyOptions {
+    pub pid: u32,
+    pub priority_only: bool,
+    pub restore: bool,
+    pub yes: bool,
+    pub json: bool,
+}
+
+/// Modo eficiencia / prioridad baja (A1): without `--yes`, only the plan
+/// is printed (S1); with it, the engine revalidates (S4), reads the
+/// previous state (S7), applies and verifies (plan section 6.4).
+pub fn run_efficiency(options: &EfficiencyOptions) -> i32 {
+    use crate::ports::actions::ProcessControl as _;
+    let control = crate::ports::actions::WindowsProcessControl;
+    // Restore reads the manifest, not the live process: a PID that already
+    // exited must still be restorable (it reports the change as expired).
+    if options.restore {
+        return restore_efficiency(&control, options);
+    }
+    let target = control.target_state(options.pid);
+    let target = match target {
+        Ok(target) => target,
+        Err(error) => {
+            println!("{}", error);
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    if !options.yes {
+        println!("Plan de la acción (nada cambiado; usa --yes para ejecutar):");
+        if options.priority_only {
+            println!(
+                "  Aplica prioridad BELOW_NORMAL a {} (PID {}).",
+                target.name, target.pid
+            );
+            println!("  Qué cambia: menos turnos de CPU cuando hay competencia.");
+            println!("  Qué no cambia: el throttling; el proceso sigue vivo.");
+        } else {
+            println!(
+                "  Aplica modo eficiencia a {} (PID {}):",
+                target.name, target.pid
+            );
+            println!("  Prioridad BELOW_NORMAL + EcoQoS (lo mismo que el «Modo Eficiencia» del administrador de tareas).");
+            println!("  Qué cambia: menos turnos de CPU y núcleos eficientes; la tarea de fondo tarda más.");
+            println!("  Qué no cambia: el proceso sigue vivo; nada se cierra ni se borra.");
+        }
+        println!("  Cómo vuelve: la sesión guarda el estado previo y lo restaura al terminar o con «Restaurar ya».");
+        println!();
+        let _ = std::io::stdout().flush();
+        return 0;
+    }
+    let mut outcome = if options.priority_only {
+        crate::engine::actions::low_priority(&control, &target, true)
+    } else {
+        crate::engine::actions::efficiency_mode(&control, &target, true)
+    };
+    let mut session_id: Option<String> = None;
+    if outcome.ok {
+        if let Some(prior) = outcome.prior {
+            let saved = session_store::default_dir().and_then(|dir| {
+                let manifest = SessionManifest {
+                    schema_version: SCHEMA_VERSION,
+                    session_id: session_store::new_session_id(),
+                    preset: String::from("custom"),
+                    started_at: chrono::Local::now().to_rfc3339(),
+                    expires_at: None,
+                    changes: vec![crate::engine::session::change_from_adjust(
+                        &target,
+                        &prior,
+                        !options.priority_only,
+                    )],
+                };
+                session_store::save(&dir, &manifest).map_err(|error| {
+                    crate::error::CleanerError::Config(format!(
+                        "no se pudo guardar el manifiesto: {error}"
+                    ))
+                })?;
+                Ok(manifest.session_id)
+            });
+            match saved {
+                Ok(id) => session_id = Some(id),
+                Err(error) => {
+                    // An adjustment without its manifest cannot be restored:
+                    // undo it before reporting the failure.
+                    let rollback =
+                        crate::engine::actions::restore_adjustment(&control, &target, &prior);
+                    outcome.ok = false;
+                    outcome.message = format!("{error}. {}", rollback.message);
+                }
+            }
+        }
+    }
+    if options.json {
+        #[derive(serde::Serialize)]
+        struct EfficiencyReport {
+            schema_version: u32,
+            tool: &'static str,
+            generated_at: String,
+            action: &'static str,
+            ok: bool,
+            message: String,
+            previous_priority: Option<u32>,
+            session_id: Option<String>,
+        }
+        let report = EfficiencyReport {
+            schema_version: 1,
+            tool: "rusty-cleaner",
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            action: if options.priority_only {
+                "low_priority"
+            } else {
+                "efficiency_mode"
+            },
+            ok: outcome.ok,
+            message: outcome.message.clone(),
+            previous_priority: outcome.prior.map(|prior| prior.priority_class),
+            session_id,
+        };
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        println!("{}", outcome.message);
+        if let Some(id) = &session_id {
+            println!(
+                "Sesión {id}: restaura con `rusty-cleaner resources efficiency {} --restore --yes`.",
+                options.pid
+            );
+        }
+    }
+    let _ = std::io::stdout().flush();
+    if outcome.ok {
+        0
+    } else {
+        1
+    }
+}
+
+/// Restores the newest session manifest that holds an adjustment for the
+/// PID. Without `--yes` it only prints the plan (S1); a manifest that fails
+/// to restore stays on disk for a retry.
+fn restore_efficiency(
+    control: &crate::ports::actions::WindowsProcessControl,
+    options: &EfficiencyOptions,
+) -> i32 {
+    let dir = match session_store::default_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            println!("{error}");
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    let found = match session_store::for_pid(&dir, options.pid) {
+        Ok(found) => found,
+        Err(error) => {
+            println!("no se pudieron leer las sesiones: {error}");
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    let Some((path, manifest)) = found.into_iter().next() else {
+        let message = format!("No hay ajustes de sesión para el PID {}.", options.pid);
+        if options.json {
+            print_restore_json(&manifestless_report(&message));
+        } else {
+            println!("{message}");
+        }
+        let _ = std::io::stdout().flush();
+        return 0;
+    };
+    if !options.yes {
+        println!("Plan de restauración (nada cambiado; usa --yes para ejecutar):");
+        for change in manifest.changes.iter().rev() {
+            let adjust = change.process();
+            println!(
+                "  {} (PID {}): devuelve prioridad {} y throttling {}/{}.",
+                adjust.name,
+                adjust.pid,
+                adjust.previous_priority,
+                adjust.previous_throttling.control,
+                adjust.previous_throttling.state
+            );
+        }
+        println!("  Si un proceso ya no existe, caduca sin error y sin tocarse.");
+        println!();
+        let _ = std::io::stdout().flush();
+        return 0;
+    }
+    let report = crate::engine::session::restore(control, &manifest);
+    if !options.json {
+        println!("{}", report.message());
+        for change in &report.changes {
+            println!(
+                "  {} (PID {}): {}",
+                change.name,
+                change.pid,
+                change_label(&change.status)
+            );
+        }
+    }
+    let removed = if report.needs_retry() {
+        Ok(())
+    } else {
+        session_store::remove(&path)
+    };
+    if let Err(error) = &removed {
+        println!("aviso: no se pudo borrar {}: {error}", path.display());
+    }
+    if options.json {
+        print_restore_json(&restore_report_json(&manifest, &report));
+    }
+    let _ = std::io::stdout().flush();
+    if report.needs_retry() || removed.is_err() {
+        1
+    } else {
+        0
+    }
+}
+
+fn change_label(status: &crate::engine::session::ChangeStatus) -> String {
+    use crate::engine::session::ChangeStatus;
+    match status {
+        ChangeStatus::Restored => String::from("restaurado"),
+        ChangeStatus::Expired => String::from("caducado (el proceso ya no existe)"),
+        ChangeStatus::ExternalChange => String::from("cambiado por fuera: no se pisa"),
+        ChangeStatus::Failed(reason) => format!("falló: {reason}"),
+    }
+}
+
+fn status_code(status: &crate::engine::session::ChangeStatus) -> &'static str {
+    use crate::engine::session::ChangeStatus;
+    match status {
+        ChangeStatus::Restored => "restored",
+        ChangeStatus::Expired => "expired",
+        ChangeStatus::ExternalChange => "external_change",
+        ChangeStatus::Failed(_) => "failed",
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RestoreStatusJson {
+    pid: u32,
+    name: String,
+    status: &'static str,
+    reason: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct RestoreReportJson {
+    schema_version: u32,
+    tool: &'static str,
+    generated_at: String,
+    action: &'static str,
+    ok: bool,
+    session_id: Option<String>,
+    message: String,
+    restored: usize,
+    expired: usize,
+    external_changes: usize,
+    failed: usize,
+    changes: Vec<RestoreStatusJson>,
+}
+
+fn manifestless_report(message: &str) -> RestoreReportJson {
+    RestoreReportJson {
+        schema_version: 1,
+        tool: "rusty-cleaner",
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        action: "restore",
+        ok: true,
+        session_id: None,
+        message: message.to_owned(),
+        restored: 0,
+        expired: 0,
+        external_changes: 0,
+        failed: 0,
+        changes: Vec::new(),
+    }
+}
+
+fn restore_report_json(
+    manifest: &SessionManifest,
+    report: &crate::engine::session::RestoreReport,
+) -> RestoreReportJson {
+    RestoreReportJson {
+        schema_version: 1,
+        tool: "rusty-cleaner",
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        action: "restore",
+        ok: !report.needs_retry(),
+        session_id: Some(manifest.session_id.clone()),
+        message: report.message(),
+        restored: report.restored(),
+        expired: report.expired(),
+        external_changes: report.external(),
+        failed: report.failed(),
+        changes: report
+            .changes
+            .iter()
+            .map(|change| RestoreStatusJson {
+                pid: change.pid,
+                name: change.name.clone(),
+                status: status_code(&change.status),
+                reason: match &change.status {
+                    crate::engine::session::ChangeStatus::Failed(reason) => Some(reason.clone()),
+                    _ => None,
+                },
+            })
+            .collect(),
+    }
+}
+
+fn print_restore_json(report: &RestoreReportJson) {
+    println!("{}", serde_json::to_string(report).unwrap_or_default());
 }
 
 pub struct AdviseOptions {

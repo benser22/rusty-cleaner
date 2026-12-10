@@ -4,6 +4,7 @@ pub mod actions;
 pub mod autostart;
 pub mod elevation;
 pub mod env;
+pub mod fs;
 pub mod packages;
 pub mod processes;
 pub mod recycle;

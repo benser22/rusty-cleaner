@@ -18,7 +18,68 @@ pub enum ActionError {
     /// The command failed with its explanation.
     #[error("{0}")]
     Failed(String),
+    /// The process the recommendation saw is not the one seen now.
+    #[error("la app cambió de identidad: no se hizo nada")]
+    Reused,
+    /// Windows denied the handle or the call (S9: no elevation).
+    #[error("Windows denegó el acceso a ese proceso; se omite sin cambios")]
+    Denied,
+    /// The process is gone: not an error, the state expired by itself.
+    #[error("el proceso ya no existe")]
+    Expired,
+    /// A process from the never list (S2).
+    #[error("es un proceso del sistema: no se toca")]
+    SystemProcess,
+    /// Windows marks it critical (S2).
+    #[error("es un proceso crítico: no se toca")]
+    Critical,
+    /// The build cannot read the EcoQoS state (S7: read before writing).
+    #[error("Windows no expone el estado de eficiencia de ese proceso; no se aplica el cambio")]
+    Unsupported,
 }
+
+/// A validated process target: identity rechecked before every write (S4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessTarget {
+    pub pid: u32,
+    pub name: String,
+    /// Full executable path, as Windows reports it.
+    pub exe: String,
+    /// FILETIME (100 ns) of the process start, against PID reuse.
+    pub start_time: u64,
+    /// True when Windows marks the process critical (S2: never touch).
+    pub critical: bool,
+}
+
+/// Previous state of one process, read before writing (S7: read first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriorState {
+    pub priority_class: u32,
+    pub throttle_control: u32,
+    pub throttle_state: u32,
+}
+
+/// Read/act on one local process of the same user. Writes are A1 and
+/// always explicit; reads may run any time.
+pub trait ProcessControl {
+    /// Identity + criticality of the pid as seen right now (S4, S2).
+    fn target_state(&self, pid: u32) -> Result<ProcessTarget, ActionError>;
+    /// Previous priority class and throttling (S7). Denied is an error.
+    fn read_state(&self, target: &ProcessTarget) -> Result<PriorState, ActionError>;
+    /// Below-normal priority + EcoQoS (the Task Manager "Efficiency mode").
+    fn apply_efficiency(&self, target: &ProcessTarget) -> Result<(), ActionError>;
+    /// Below-normal priority only, throttling untouched.
+    fn apply_low_priority(&self, target: &ProcessTarget) -> Result<(), ActionError>;
+    /// Restore what `read_state` saw, per plan section 6.4.
+    fn restore(&self, target: &ProcessTarget, prior: &PriorState) -> Result<(), ActionError>;
+    /// True when the expected state is in place: below-normal priority, plus
+    /// throttling when `ecoqos` was applied.
+    fn verify_applied(&self, target: &ProcessTarget, ecoqos: bool) -> Result<bool, ActionError>;
+}
+
+use crate::domain::session::{
+    BELOW_NORMAL_PRIORITY_CLASS, THROTTLING_CONTROL_ON, THROTTLING_STATE_ON,
+};
 
 /// Read/act on external services. Reads are cheap and may run any time;
 /// stops are A2 and always explicit.
@@ -57,6 +118,246 @@ impl ExternalControl for WindowsControl {
             &["desktop", "stop"],
             "Docker se detuvo correctamente; se reinicia con «docker desktop start».",
         )
+    }
+}
+
+/// Windows adapter of the process port (unsafe confined to ports/, ADR-003).
+pub struct WindowsProcessControl;
+
+mod process_api {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, GetPriorityClass, GetProcessInformation, GetProcessTimes,
+        IsProcessCritical, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
+        SetPriorityClass, SetProcessInformation, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
+        PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    };
+
+    /// Read-only access for identity, priority and throttling reads.
+    pub fn query_access() -> PROCESS_ACCESS_RIGHTS {
+        PROCESS_QUERY_LIMITED_INFORMATION
+    }
+
+    /// Read plus set, for the A1 adjustments and their restore.
+    pub fn write_access() -> PROCESS_ACCESS_RIGHTS {
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION
+    }
+
+    /// Maps OpenProcess failures: a gone PID is an expired state, not a
+    /// permission problem (S9: no elevation, but no false alarm either).
+    fn classify(error: windows::core::Error) -> crate::ports::actions::ActionError {
+        use windows::core::HRESULT;
+        use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND};
+        let code = error.code();
+        if code == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0)
+            || code == HRESULT::from_win32(ERROR_NOT_FOUND.0)
+        {
+            crate::ports::actions::ActionError::Expired
+        } else {
+            crate::ports::actions::ActionError::Denied
+        }
+    }
+
+    /// RAII handle: every error path closes it (section 6.9).
+    pub struct OwnedHandle(HANDLE);
+    impl OwnedHandle {
+        pub fn open(
+            pid: u32,
+            access: PROCESS_ACCESS_RIGHTS,
+        ) -> Result<Self, crate::ports::actions::ActionError> {
+            unsafe { OpenProcess(access, false, pid) }
+                .map(OwnedHandle)
+                .map_err(classify)
+        }
+        pub fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn identity(
+        handle: HANDLE,
+    ) -> Result<(String, u64, bool), crate::ports::actions::ActionError> {
+        unsafe {
+            // A terminated process can still be opened while a handle keeps
+            // its pid alive; it is gone for the user, so it expires. Checked
+            // first: the name query already fails on a dead process.
+            let mut exit_code = 0u32;
+            GetExitCodeProcess(handle, &mut exit_code)
+                .map_err(|_| crate::ports::actions::ActionError::Denied)?;
+            if exit_code != windows::Win32::Foundation::STILL_ACTIVE.0 as u32 {
+                return Err(crate::ports::actions::ActionError::Expired);
+            }
+
+            // One heap buffer covers the maximum Win32 path length.
+            let mut buffer = vec![0u16; 32_768];
+            let mut size = buffer.len() as u32;
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR::from_raw(buffer.as_mut_ptr()),
+                &mut size,
+            )
+            .map_err(|_| crate::ports::actions::ActionError::Denied)?;
+            let exe = String::from_utf16_lossy(&buffer[..size as usize]);
+
+            let mut created = windows::Win32::Foundation::FILETIME::default();
+            let mut exited = windows::Win32::Foundation::FILETIME::default();
+            let mut kernel = windows::Win32::Foundation::FILETIME::default();
+            let mut user = windows::Win32::Foundation::FILETIME::default();
+            GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user)
+                .map_err(|_| crate::ports::actions::ActionError::Denied)?;
+            let start_time = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+
+            let mut critical = windows::core::BOOL::default();
+            IsProcessCritical(handle, &mut critical)
+                .map_err(|_| crate::ports::actions::ActionError::Denied)?;
+            Ok((exe, start_time, critical.as_bool()))
+        }
+    }
+
+    pub fn priority(handle: HANDLE) -> Result<u32, crate::ports::actions::ActionError> {
+        let class = unsafe { GetPriorityClass(handle) };
+        if class == 0 {
+            return Err(crate::ports::actions::ActionError::Denied);
+        }
+        Ok(class)
+    }
+
+    pub fn throttling(handle: HANDLE) -> Result<(u32, u32), crate::ports::actions::ActionError> {
+        unsafe {
+            // GetProcessInformation needs the version field too, not just Set:
+            // with zero it fails with ERROR_INVALID_PARAMETER on current builds.
+            let mut state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: 0,
+                StateMask: 0,
+            };
+            GetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                &mut state as *mut _ as *mut _,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+            .map_err(|_| crate::ports::actions::ActionError::Unsupported)?;
+            Ok((state.ControlMask, state.StateMask))
+        }
+    }
+
+    pub fn set_priority(
+        handle: HANDLE,
+        class: u32,
+    ) -> Result<(), crate::ports::actions::ActionError> {
+        unsafe {
+            SetPriorityClass(handle, PROCESS_CREATION_FLAGS(class))
+                .map_err(|_| crate::ports::actions::ActionError::Denied)
+        }
+    }
+
+    pub fn set_throttling(
+        handle: HANDLE,
+        control: u32,
+        state_value: u32,
+    ) -> Result<(), crate::ports::actions::ActionError> {
+        unsafe {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: control,
+                StateMask: state_value,
+            };
+            SetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                &state as *const _ as *const _,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+            .map_err(|_| crate::ports::actions::ActionError::Denied)
+        }
+    }
+}
+
+impl ProcessControl for WindowsProcessControl {
+    fn target_state(&self, pid: u32) -> Result<ProcessTarget, ActionError> {
+        if pid <= 4 {
+            return Err(ActionError::SystemProcess);
+        }
+        let handle = process_api::OwnedHandle::open(pid, process_api::query_access())?;
+        let (exe, start_time, critical) = process_api::identity(handle.raw())?;
+        let name = std::path::Path::new(&exe)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(ProcessTarget {
+            pid,
+            name,
+            exe,
+            start_time,
+            critical,
+        })
+    }
+
+    fn read_state(&self, target: &ProcessTarget) -> Result<PriorState, ActionError> {
+        let handle = process_api::OwnedHandle::open(target.pid, process_api::query_access())?;
+        let (exe, start_time, _) = process_api::identity(handle.raw())?;
+        if exe != target.exe || start_time != target.start_time {
+            return Err(ActionError::Reused);
+        }
+        let (throttle_control, throttle_state) = process_api::throttling(handle.raw())?;
+        Ok(PriorState {
+            priority_class: process_api::priority(handle.raw())?,
+            throttle_control,
+            throttle_state,
+        })
+    }
+
+    fn apply_efficiency(&self, target: &ProcessTarget) -> Result<(), ActionError> {
+        let handle = process_api::OwnedHandle::open(target.pid, process_api::write_access())?;
+        let (exe, start_time, _) = process_api::identity(handle.raw())?;
+        if exe != target.exe || start_time != target.start_time {
+            return Err(ActionError::Reused);
+        }
+        process_api::set_priority(handle.raw(), BELOW_NORMAL_PRIORITY_CLASS)?;
+        process_api::set_throttling(handle.raw(), THROTTLING_CONTROL_ON, THROTTLING_STATE_ON)
+    }
+
+    fn apply_low_priority(&self, target: &ProcessTarget) -> Result<(), ActionError> {
+        let handle = process_api::OwnedHandle::open(target.pid, process_api::write_access())?;
+        let (exe, start_time, _) = process_api::identity(handle.raw())?;
+        if exe != target.exe || start_time != target.start_time {
+            return Err(ActionError::Reused);
+        }
+        process_api::set_priority(handle.raw(), BELOW_NORMAL_PRIORITY_CLASS)
+    }
+
+    fn restore(&self, target: &ProcessTarget, prior: &PriorState) -> Result<(), ActionError> {
+        let handle = process_api::OwnedHandle::open(target.pid, process_api::write_access())?;
+        let (exe, start_time, _) = process_api::identity(handle.raw())?;
+        if exe != target.exe || start_time != target.start_time {
+            // The pid now runs another program: nothing to undo.
+            return Ok(());
+        }
+        process_api::set_priority(handle.raw(), prior.priority_class)?;
+        process_api::set_throttling(handle.raw(), prior.throttle_control, prior.throttle_state)
+    }
+
+    fn verify_applied(&self, target: &ProcessTarget, ecoqos: bool) -> Result<bool, ActionError> {
+        let handle = process_api::OwnedHandle::open(target.pid, process_api::query_access())?;
+        let priority = process_api::priority(handle.raw())?;
+        if priority != BELOW_NORMAL_PRIORITY_CLASS {
+            return Ok(false);
+        }
+        if !ecoqos {
+            return Ok(true);
+        }
+        let (control, state) = process_api::throttling(handle.raw())?;
+        Ok(control == THROTTLING_CONTROL_ON && state == THROTTLING_STATE_ON)
     }
 }
 
@@ -183,6 +484,43 @@ mod tests {
             stopped: false,
         };
         assert!(!verify_stopped(&alive, false).unwrap());
+    }
+
+    #[test]
+    fn the_own_process_identity_is_readable() {
+        let control = WindowsProcessControl;
+        let target = control.target_state(std::process::id()).unwrap();
+        assert!(target.exe.to_ascii_lowercase().ends_with(".exe"));
+        assert!(target.start_time > 0);
+        assert!(!target.critical);
+    }
+
+    #[test]
+    fn own_process_priority_is_readable() {
+        use crate::ports::actions::ProcessControl as _;
+        let control = WindowsProcessControl;
+        let target = control.target_state(std::process::id()).unwrap();
+        let state = control.read_state(&target).unwrap();
+        assert!(state.priority_class > 0);
+    }
+
+    #[test]
+    fn efficiency_round_trip_on_a_helper_process() {
+        use crate::ports::actions::ProcessControl as _;
+        // ping keeps running with stdin redirected, unlike timeout.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "60", "127.0.0.1"])
+            .spawn()
+            .expect("helper process");
+        let control = WindowsProcessControl;
+        let target = control.target_state(child.id()).expect("identity");
+        let prior = control.read_state(&target).expect("prior state");
+        control.apply_efficiency(&target).expect("apply efficiency");
+        assert!(control.verify_applied(&target, true).unwrap());
+        control.restore(&target, &prior).expect("restore");
+        assert_eq!(control.read_state(&target).unwrap(), prior);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

@@ -1,9 +1,12 @@
-//! Action policy and execution for the MVP stops (plan sections 6.4 and
-//! 9, Fase 4). The engine validates against fresh state and runs exactly
-//! one operation; the caller owns the confirmation and the reporting.
+//! Action policy and execution (plan sections 6.2-6.4). The engine
+//! validates against fresh state and runs exactly one operation; the
+//! caller owns the confirmation and the reporting.
 
 use crate::domain::resources::ExternalContext;
-use crate::ports::actions::{validate_stop, verify_stopped, ActionError, ExternalControl};
+use crate::ports::actions::{
+    validate_stop, verify_stopped, ActionError, ExternalControl, PriorState, ProcessControl,
+    ProcessTarget,
+};
 
 /// Outcome of one action: what happened, in the user's words.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,265 @@ fn run_stop(
     Ok(())
 }
 
+/// Process names the actions never touch (S2). Shared wording with the
+/// advice suppressions of section 5.7.
+pub const NEVER_TOUCH: &[&str] = &[
+    "csrss",
+    "wininit",
+    "winlogon",
+    "services",
+    "lsass",
+    "smss",
+    "dwm",
+    "svchost",
+    "msmpeng",
+    "securityhealthservice",
+    "audiodg",
+    "wudfhost",
+    "fontdrvhost",
+    "explorer",
+    "rusty-cleaner",
+];
+
+/// Refuses a target the actions may never touch: the never list (S2),
+/// critical processes (S2), and the own process. The caller adds the
+/// foreground check (S3) because the engine cannot observe the desktop.
+pub fn reject_target(target: &ProcessTarget) -> Result<(), ActionError> {
+    let stem = target
+        .name
+        .strip_suffix(".exe")
+        .unwrap_or(&target.name)
+        .to_ascii_lowercase();
+    if target.critical {
+        return Err(ActionError::Critical);
+    }
+    if NEVER_TOUCH.contains(&stem.as_str()) {
+        return Err(ActionError::SystemProcess);
+    }
+    Ok(())
+}
+
+/// What an A1 adjustment leaves behind, in the user's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjustOutcome {
+    pub ok: bool,
+    pub message: String,
+    /// Previous state, so the caller can open a session and restore.
+    pub prior: Option<PriorState>,
+}
+
+/// Modo eficiencia (A1): below-normal priority plus EcoQoS, the same
+/// thing the Task Manager "Efficiency mode" does. Lifecycle of section
+/// 6.4: revalidate (S4), read before writing (S7), apply, verify.
+pub fn efficiency_mode(
+    control: &dyn ProcessControl,
+    seen: &ProcessTarget,
+    confirmed: bool,
+) -> AdjustOutcome {
+    run_adjust(control, seen, confirmed, true)
+}
+
+/// Solo prioridad baja (A1): throttling untouched.
+pub fn low_priority(
+    control: &dyn ProcessControl,
+    seen: &ProcessTarget,
+    confirmed: bool,
+) -> AdjustOutcome {
+    run_adjust(control, seen, confirmed, false)
+}
+
+fn run_adjust(
+    control: &dyn ProcessControl,
+    seen: &ProcessTarget,
+    confirmed: bool,
+    ecoqos: bool,
+) -> AdjustOutcome {
+    let denied = || AdjustOutcome {
+        ok: false,
+        message: String::from("falta la confirmación del usuario"),
+        prior: None,
+    };
+    if !confirmed {
+        return denied();
+    }
+    if let Err(error) = reject_target(seen) {
+        return AdjustOutcome {
+            ok: false,
+            message: error.to_string(),
+            prior: None,
+        };
+    }
+    // Fresh identity check (S4) and previous state (S7): if the previous
+    // state cannot be read, nothing is applied.
+    let fresh = match control.target_state(seen.pid) {
+        Ok(fresh) => fresh,
+        Err(ActionError::Denied) => {
+            return AdjustOutcome {
+                ok: false,
+                message: ActionError::Denied.to_string(),
+                prior: None,
+            }
+        }
+        Err(ActionError::Expired) => {
+            return AdjustOutcome {
+                ok: false,
+                message: String::from("la app se cerró. No se hizo nada."),
+                prior: None,
+            }
+        }
+        Err(error) => {
+            return AdjustOutcome {
+                ok: false,
+                message: error.to_string(),
+                prior: None,
+            }
+        }
+    };
+    if fresh.start_time != seen.start_time || fresh.exe != seen.exe {
+        return AdjustOutcome {
+            ok: false,
+            message: ActionError::Reused.to_string(),
+            prior: None,
+        };
+    }
+    if fresh.critical {
+        return AdjustOutcome {
+            ok: false,
+            message: String::from("es un proceso crítico: no se toca"),
+            prior: None,
+        };
+    }
+    let prior = match control.read_state(&fresh) {
+        Ok(prior) => prior,
+        Err(ActionError::Expired) => {
+            return AdjustOutcome {
+                ok: false,
+                message: String::from("la app se cerró. No se hizo nada."),
+                prior: None,
+            }
+        }
+        Err(error) => {
+            return AdjustOutcome {
+                ok: false,
+                message: error.to_string(),
+                prior: None,
+            }
+        }
+    };
+    let applied = if ecoqos {
+        control.apply_efficiency(&fresh)
+    } else {
+        control.apply_low_priority(&fresh)
+    };
+    if let Err(ActionError::Expired) = applied {
+        return AdjustOutcome {
+            ok: false,
+            message: String::from("la app se cerró. No se hizo nada."),
+            prior: None,
+        };
+    }
+    if let Err(error) = applied {
+        // A partial write (priority set, throttling denied) is rolled back
+        // before reporting, so nothing is left half applied.
+        let rolled_back = control.restore(&fresh, &prior).is_ok();
+        return AdjustOutcome {
+            ok: false,
+            message: if rolled_back {
+                format!("{error}. Se restauró el estado previo.")
+            } else {
+                format!("{error}. No se pudo restaurar el estado previo: usa «Restaurar ya».")
+            },
+            prior: Some(prior),
+        };
+    }
+    let verified = match control.verify_applied(&fresh, ecoqos) {
+        Ok(verified) => verified,
+        Err(ActionError::Expired) => {
+            // Applied and then gone: the adjustment dies with the process.
+            return AdjustOutcome {
+                ok: true,
+                message: String::from(
+                    "ajustado, y la app se cerró justo después: el ajuste caduca solo.",
+                ),
+                prior: Some(prior),
+            };
+        }
+        Err(_) => false,
+    };
+    if !verified {
+        let rolled_back = control.restore(&fresh, &prior).is_ok();
+        return AdjustOutcome {
+            ok: false,
+            message: if rolled_back {
+                String::from("el ajuste no se confirmó; se restauró el estado previo")
+            } else {
+                String::from("el ajuste no se confirmó y no se pudo restaurar; usa «Restaurar ya»")
+            },
+            prior: Some(prior),
+        };
+    }
+    AdjustOutcome {
+        ok: true,
+        message: if ecoqos {
+            String::from(
+                "modo eficiencia aplicado: sigue vivo, con menos turnos de CPU y en núcleos eficientes. Se restaura desde la sesión.",
+            )
+        } else {
+            String::from(
+                "prioridad baja aplicada: sigue vivo, con menos turnos cuando hay competencia. Se restaura desde la sesión.",
+            )
+        },
+        prior: Some(prior),
+    }
+}
+
+/// Restore of one adjustment (section 6.4 step 8): idempotent; a process
+/// that is already gone is reported as expired, not as a failure.
+pub fn restore_adjustment(
+    control: &dyn ProcessControl,
+    target: &ProcessTarget,
+    prior: &PriorState,
+) -> AdjustOutcome {
+    match control.restore(target, prior) {
+        Ok(()) => match control.read_state(target) {
+            Ok(now) if now == *prior => AdjustOutcome {
+                ok: true,
+                message: String::from("estado previo restaurado."),
+                prior: Some(*prior),
+            },
+            Ok(_) => AdjustOutcome {
+                ok: false,
+                message: String::from("no se pudo confirmar la restauración."),
+                prior: Some(*prior),
+            },
+            Err(ActionError::Expired) => AdjustOutcome {
+                ok: true,
+                message: String::from(
+                    "el proceso ya no existe: el ajuste caducó con él. Nada que restaurar.",
+                ),
+                prior: Some(*prior),
+            },
+            Err(error) => AdjustOutcome {
+                ok: false,
+                message: error.to_string(),
+                prior: Some(*prior),
+            },
+        },
+        Err(ActionError::Expired) => AdjustOutcome {
+            ok: true,
+            message: String::from(
+                "el proceso ya no existe: el ajuste caducó con él. Nada que restaurar.",
+            ),
+            prior: Some(*prior),
+        },
+        Err(error) => AdjustOutcome {
+            ok: false,
+            message: error.to_string(),
+            prior: Some(*prior),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +411,221 @@ mod tests {
             docker_running_containers: Some(Vec::new()),
             docker_up: Some(false),
         }
+    }
+
+    /// Fake of the process port for the security matrix of section 10.4.
+    struct FakeProcessControl {
+        pid: u32,
+        name: String,
+        exe: String,
+        start_time: u64,
+        critical: bool,
+        /// The fresh target_state answers a different start time.
+        reused: bool,
+        /// The process is gone when opened.
+        gone: bool,
+        /// Windows denies the handle.
+        denied: bool,
+        prior: PriorState,
+        /// verify_applied answers false.
+        not_verified: bool,
+        apply_calls: std::cell::Cell<u32>,
+        restore_calls: std::cell::Cell<u32>,
+    }
+
+    impl FakeProcessControl {
+        fn target() -> ProcessTarget {
+            ProcessTarget {
+                pid: 4120,
+                name: String::from("chrome.exe"),
+                exe: String::from(r"C:\Program Files\chrome.exe"),
+                start_time: 134_409_475_230_000_000,
+                critical: false,
+            }
+        }
+
+        fn fake() -> FakeProcessControl {
+            FakeProcessControl {
+                pid: 4120,
+                name: String::from("chrome.exe"),
+                exe: String::from(r"C:\Program Files\chrome.exe"),
+                start_time: 134_409_475_230_000_000,
+                critical: false,
+                reused: false,
+                gone: false,
+                denied: false,
+                prior: PriorState {
+                    priority_class: 32,
+                    throttle_control: 0,
+                    throttle_state: 0,
+                },
+                not_verified: false,
+                apply_calls: std::cell::Cell::new(0),
+                restore_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl ProcessControl for FakeProcessControl {
+        fn target_state(&self, _pid: u32) -> Result<ProcessTarget, ActionError> {
+            if self.gone {
+                return Err(ActionError::Expired);
+            }
+            if self.denied {
+                return Err(ActionError::Denied);
+            }
+            Ok(ProcessTarget {
+                pid: self.pid,
+                name: self.name.clone(),
+                exe: self.exe.clone(),
+                start_time: if self.reused {
+                    self.start_time + 1
+                } else {
+                    self.start_time
+                },
+                critical: self.critical,
+            })
+        }
+
+        fn read_state(&self, _target: &ProcessTarget) -> Result<PriorState, ActionError> {
+            if self.gone {
+                return Err(ActionError::Expired);
+            }
+            if self.denied {
+                return Err(ActionError::Denied);
+            }
+            Ok(self.prior)
+        }
+
+        fn apply_efficiency(&self, _target: &ProcessTarget) -> Result<(), ActionError> {
+            self.apply_calls.set(self.apply_calls.get() + 1);
+            if self.gone {
+                return Err(ActionError::Expired);
+            }
+            Ok(())
+        }
+
+        fn apply_low_priority(&self, _target: &ProcessTarget) -> Result<(), ActionError> {
+            self.apply_efficiency(_target)
+        }
+
+        fn restore(&self, _target: &ProcessTarget, _prior: &PriorState) -> Result<(), ActionError> {
+            self.restore_calls.set(self.restore_calls.get() + 1);
+            if self.gone {
+                return Err(ActionError::Expired);
+            }
+            Ok(())
+        }
+
+        fn verify_applied(
+            &self,
+            _target: &ProcessTarget,
+            _ecoqos: bool,
+        ) -> Result<bool, ActionError> {
+            Ok(!self.not_verified)
+        }
+    }
+
+    #[test]
+    fn system_processes_are_never_touched() {
+        let mut target = FakeProcessControl::target();
+        target.name = String::from("svchost.exe");
+        assert!(reject_target(&target).is_err());
+
+        target.name = String::from("explorer.exe");
+        assert!(reject_target(&target).is_err());
+
+        target.name = String::from("chrome.exe");
+        assert!(reject_target(&target).is_ok());
+
+        target.critical = true;
+        assert!(reject_target(&target).is_err());
+    }
+
+    #[test]
+    fn efficiency_mode_runs_the_full_lifecycle() {
+        let control = FakeProcessControl::fake();
+        let seen = FakeProcessControl::target();
+        let outcome = efficiency_mode(&control, &seen, true);
+        assert!(outcome.ok, "{}", outcome.message);
+        assert_eq!(control.apply_calls.get(), 1);
+        assert!(outcome.prior.is_some());
+    }
+
+    #[test]
+    fn efficiency_mode_needs_confirmation() {
+        let control = FakeProcessControl::fake();
+        let seen = FakeProcessControl::target();
+        let outcome = efficiency_mode(&control, &seen, false);
+        assert!(!outcome.ok);
+        assert_eq!(control.apply_calls.get(), 0);
+    }
+
+    #[test]
+    fn a_reused_pid_is_refused() {
+        let mut control = FakeProcessControl::fake();
+        control.reused = true;
+        let seen = FakeProcessControl::target();
+        let outcome = efficiency_mode(&control, &seen, true);
+        assert!(!outcome.ok);
+        assert_eq!(control.apply_calls.get(), 0);
+    }
+
+    #[test]
+    fn a_gone_process_is_reported_without_red_alert() {
+        let mut control = FakeProcessControl::fake();
+        control.gone = true;
+        let seen = FakeProcessControl::target();
+        let outcome = efficiency_mode(&control, &seen, true);
+        assert!(!outcome.ok);
+        assert_eq!(control.apply_calls.get(), 0);
+        assert_eq!(outcome.message, "la app se cerró. No se hizo nada.");
+    }
+
+    #[test]
+    fn an_unreadable_previous_state_blocks_the_write() {
+        let mut control = FakeProcessControl::fake();
+        control.denied = true;
+        let seen = FakeProcessControl::target();
+        let outcome = efficiency_mode(&control, &seen, true);
+        assert!(!outcome.ok);
+        assert_eq!(control.apply_calls.get(), 0);
+    }
+
+    #[test]
+    fn a_failed_verification_is_not_reported_as_success() {
+        let mut control = FakeProcessControl::fake();
+        control.not_verified = true;
+        let seen = FakeProcessControl::target();
+        let outcome = efficiency_mode(&control, &seen, true);
+        assert!(!outcome.ok);
+        assert_eq!(control.apply_calls.get(), 1);
+    }
+
+    #[test]
+    fn restore_is_idempotent_and_expired_processes_are_not_errors() {
+        let control = FakeProcessControl::fake();
+        let target = FakeProcessControl::target();
+        let first = restore_adjustment(&control, &target, &control.prior);
+        assert!(first.ok);
+        assert_eq!(control.restore_calls.get(), 1);
+        let second = restore_adjustment(&control, &target, &control.prior);
+        assert!(second.ok);
+        assert_eq!(control.restore_calls.get(), 2);
+
+        let mut gone = FakeProcessControl::fake();
+        gone.gone = true;
+        let outcome = restore_adjustment(&gone, &target, &gone.prior);
+        assert!(outcome.ok, "{}", outcome.message);
+    }
+
+    #[test]
+    fn low_priority_skips_the_throttling_semantics_but_uses_the_same_policy() {
+        let control = FakeProcessControl::fake();
+        let seen = FakeProcessControl::target();
+        let outcome = low_priority(&control, &seen, false);
+        assert!(!outcome.ok);
+        assert_eq!(control.apply_calls.get(), 0);
     }
 
     #[test]

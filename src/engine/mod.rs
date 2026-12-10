@@ -17,5 +17,6 @@ pub mod restore_clean;
 pub mod safety;
 pub mod scanner;
 pub mod score;
+pub mod session;
 pub mod shortcut;
 pub mod sniff;

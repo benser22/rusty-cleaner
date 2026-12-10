@@ -7,3 +7,4 @@ pub mod finding;
 pub mod report;
 pub mod resources;
 pub mod rule;
+pub mod session;

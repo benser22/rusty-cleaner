@@ -49,6 +49,23 @@ fn main() {
                     &commands::resources::StopOptions { target, yes, json },
                 ));
             }
+            rusty_cleaner::cli::args::ResourcesAction::Efficiency {
+                pid,
+                priority_only,
+                restore,
+                yes,
+                json,
+            } => {
+                std::process::exit(commands::resources::run_efficiency(
+                    &commands::resources::EfficiencyOptions {
+                        pid,
+                        priority_only,
+                        restore,
+                        yes,
+                        json,
+                    },
+                ));
+            }
             rusty_cleaner::cli::args::ResourcesAction::Processes { sort, limit, json } => {
                 std::process::exit(commands::resources::run_processes(
                     &commands::resources::ProcessesOptions {
