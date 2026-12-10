@@ -126,6 +126,16 @@ pub enum AppsSort {
     Path,
 }
 
+/// Sortable columns of the Rendimiento consumers table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourcesSort {
+    Name,
+    Processes,
+    Memory,
+    Cpu,
+    Window,
+}
+
 /// Outcome of an analysis worker: findings, duplicate groups as
 /// finding indices, and wasted bytes for duplicates.
 type AnalysisOutcome = Result<(Vec<Finding>, Vec<Vec<usize>>, u64), String>;
@@ -269,6 +279,9 @@ pub struct App {
     pub resources_detail: Option<usize>,
     /// Frozen order of the consumers table (None = sort on next frame).
     pub resources_order: Option<Vec<String>>,
+    /// Active consumers-table sort column (arrow in the header).
+    pub resources_sort: Option<ResourcesSort>,
+    pub resources_sort_desc: bool,
     /// Selected group name in the consumers table.
     pub resources_selected: Option<String>,
     /// Group name shown in the group detail modal.
@@ -367,6 +380,8 @@ impl App {
             resources_sampler_started: false,
             resources_detail: None,
             resources_order: None,
+            resources_sort: None,
+            resources_sort_desc: false,
             resources_selected: None,
             resources_group_detail: None,
         }
@@ -444,6 +459,19 @@ impl App {
             self.apps_sort = Some(key);
             self.apps_sort_desc = false;
         }
+    }
+
+    /// Flips or sets the consumers sort; returns the new direction.
+    /// The view materializes the row order once, so the table stays
+    /// frozen while reading (plan appendix D) until the next click.
+    pub fn toggle_resources_sort(&mut self, key: ResourcesSort) -> bool {
+        if self.resources_sort == Some(key) {
+            self.resources_sort_desc = !self.resources_sort_desc;
+        } else {
+            self.resources_sort = Some(key);
+            self.resources_sort_desc = false;
+        }
+        self.resources_sort_desc
     }
 
     /// The inventory in display order (stable, sorted when active).

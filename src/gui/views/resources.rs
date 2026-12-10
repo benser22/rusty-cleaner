@@ -16,124 +16,198 @@ pub fn bar(app: &mut App, ctx: &egui::Context) {
         .frame(
             egui::Frame::default()
                 .fill(theme::PANEL_BG)
-                .inner_margin(8.0),
+                .inner_margin(egui::Margin {
+                    left: 8,
+                    right: 8,
+                    top: 4,
+                    bottom: 4,
+                }),
         )
         .show(ctx, |ui| {
             ui.label("Muestreo cada 2 s. Solo lectura: esta pestaña no modifica nada.");
         });
 }
 
-/// Central view: pressure chip, memory bars, consumers and recommendations.
+/// Central view: state, consumers, recommendations and session history.
+/// The whole tab scrolls as one area, so nothing is ever cut at the
+/// minimum window height or under scaling.
 pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let live = app.resources.read();
     if let Some(error) = &live.error {
         widgets::hint(ui, error);
         return;
     }
-    ui.add_space(4.0);
-    chip_and_bars(ui, &live);
-    ui.add_space(8.0);
-    consumers_table(app, &live, ui);
-    ui.add_space(8.0);
-    recommendations(app, &live, ui);
-    ui.add_space(8.0);
-    sessions_and_history(&live, ui);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Estado").strong());
+            ui.add_space(2.0);
+            estado_panel(ui, &live);
+            ui.add_space(12.0);
+            consumers_table(app, &live, ui);
+            ui.add_space(8.0);
+            recommendations(app, &live, ui);
+            ui.add_space(8.0);
+            sessions_and_history(&live, ui);
+            ui.add_space(12.0);
+        });
 }
 
-fn chip_and_bars(ui: &mut egui::Ui, live: &ResourcesLive) {
-    ui.horizontal(|ui| {
-        // Pressure chip: word + symbol, color is never the only signal.
+/// Spanish decimal comma for the numbers this tab paints.
+fn es_human(bytes: u64) -> String {
+    crate::util::human(bytes).replace('.', ",")
+}
+
+fn es_number(value: f32) -> String {
+    format!("{value:.1}").replace('.', ",")
+}
+
+/// State panel: one plain-language word, then the three meters.
+fn estado_panel(ui: &mut egui::Ui, live: &ResourcesLive) {
+    theme::sunken(ui, theme::PANEL_BG, true, |ui| {
         match live.pressure {
             None => {
                 let fraction = (live.samples as f32 / 5.0).clamp(0.0, 1.0);
-                ui.label("Midiendo…");
-                widgets::progress_bar98(ui, 120.0, 14.0, Some(fraction));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Midiendo").strong());
+                    widgets::progress_bar98(ui, 160.0, 14.0, Some(fraction));
+                    ui.label("juntando las primeras lecturas…");
+                });
             }
             Some(pressure) => {
-                let (label, symbol, color) = chip_face(pressure);
-                ui.label(
-                    egui::RichText::new(format!("{symbol} {label}"))
-                        .strong()
-                        .color(color),
+                let (label, color) = chip_face(pressure);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(label).strong().size(16.0).color(color));
+                    ui.label(format!("presión {} de 100", pressure.score));
+                    if pressure.estimated {
+                        ui.label("(estimada: sin datos de paginación)");
+                    }
+                });
+            }
+        }
+        ui.add_space(4.0);
+        if let Some(snapshot) = &live.snapshot {
+            if let Some(memory) = &snapshot.memory {
+                let used = memory.used_bytes();
+                let total = memory.total_bytes;
+                meter(
+                    ui,
+                    "Memoria en uso",
+                    used,
+                    total,
+                    &es_human(used),
+                    &es_human(total),
                 );
-                ui.label(format!("presión {}/100", pressure.score));
-                if pressure.estimated {
-                    ui.label("(estimada: sin datos de paginación)");
+                if let (Some(commit), Some(limit)) =
+                    (memory.commit_bytes, memory.commit_limit_bytes)
+                {
+                    meter(
+                        ui,
+                        "Compromiso",
+                        commit,
+                        limit,
+                        &es_human(commit),
+                        &es_human(limit),
+                    );
                 }
+            }
+            if let Some(cpu) = &snapshot.cpu {
+                ui.horizontal(|ui| {
+                    widgets::table_cell(ui, 120.0, 16.0, |ui| {
+                        ui.label(egui::RichText::new("CPU").strong());
+                    });
+                    let fraction = cpu.global_percent / 100.0;
+                    let bar_w = (ui.available_width() - 200.0).clamp(180.0, 560.0);
+                    widgets::progress_bar98(ui, bar_w, 14.0, Some(fraction.clamp(0.0, 1.0)));
+                    ui.label(format!("{} %", es_number(cpu.global_percent)));
+                });
             }
         }
     });
-    ui.add_space(4.0);
-    if let Some(snapshot) = &live.snapshot {
-        if let Some(memory) = &snapshot.memory {
-            let used = memory.used_bytes();
-            let total = memory.total_bytes;
-            meter(
-                ui,
-                "Memoria en uso",
-                used,
-                total,
-                &crate::util::human(used),
-                &crate::util::human(total),
-            );
-            if let (Some(commit), Some(limit)) = (memory.commit_bytes, memory.commit_limit_bytes) {
-                meter(
-                    ui,
-                    "Compromiso",
-                    commit,
-                    limit,
-                    &crate::util::human(commit),
-                    &crate::util::human(limit),
-                );
-            }
-        }
-        if let Some(cpu) = &snapshot.cpu {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("CPU").strong());
-                let fraction = cpu.global_percent / 100.0;
-                widgets::progress_bar98(ui, 200.0, 16.0, Some(fraction.clamp(0.0, 1.0)));
-                ui.label(format!("{:.1} % de 100 %", cpu.global_percent));
-            });
-        }
-    }
 }
 
-fn chip_face(pressure: Pressure) -> (&'static str, &'static str, egui::Color32) {
+fn chip_face(pressure: Pressure) -> (&'static str, egui::Color32) {
     match pressure.level {
-        PressureLevel::Relaxed => ("Holgado", "●", theme::TEXT),
-        PressureLevel::Watch => ("Atención", "▲", theme::REVIEW_YELLOW),
-        PressureLevel::High => ("Alta", "▲▲", theme::REVIEW_YELLOW),
-        PressureLevel::Critical => ("Crítica", "■", theme::DANGER),
+        PressureLevel::Relaxed => ("Holgado", theme::TEXT),
+        PressureLevel::Watch => ("Atención", theme::REVIEW_YELLOW),
+        PressureLevel::High => ("Alta", theme::REVIEW_YELLOW),
+        PressureLevel::Critical => ("Crítica", theme::DANGER),
     }
 }
 
 fn meter(ui: &mut egui::Ui, label: &str, used: u64, total: u64, used_text: &str, total_text: &str) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).strong());
+        widgets::table_cell(ui, 120.0, 16.0, |ui| {
+            ui.label(egui::RichText::new(label).strong());
+        });
         let fraction = if total > 0 {
             used as f32 / total as f32
         } else {
             0.0
         };
-        widgets::progress_bar98(ui, 200.0, 16.0, Some(fraction.clamp(0.0, 1.0)));
-        ui.label(format!("{} de {}", used_text, total_text));
+        // The bar stretches with the window instead of stranding a
+        // white void at the right of the panel.
+        let bar_w = (ui.available_width() - 340.0).clamp(180.0, 560.0);
+        widgets::progress_bar98(ui, bar_w, 14.0, Some(fraction.clamp(0.0, 1.0)));
+        let percent = if total > 0 {
+            (used * 100).div_ceil(total)
+        } else {
+            0
+        };
+        ui.label(format!("{} de {} ({percent} %)", used_text, total_text));
     });
 }
 
+/// Group names ordered by a header column (house table convention:
+/// click sets ascending, a second click flips). Name breaks ties.
+fn sorted_group_names(
+    groups: &[crate::domain::resources::ProcessGroup],
+    key: crate::gui::state::ResourcesSort,
+    desc: bool,
+) -> Vec<String> {
+    use crate::gui::state::ResourcesSort;
+    let mut sorted: Vec<&crate::domain::resources::ProcessGroup> = groups.iter().collect();
+    sorted.sort_by(|a, b| {
+        let primary = match key {
+            ResourcesSort::Name => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+            ResourcesSort::Processes => a.processes.cmp(&b.processes),
+            ResourcesSort::Memory => a.working_set.cmp(&b.working_set),
+            ResourcesSort::Cpu => a
+                .cpu_percent
+                .partial_cmp(&b.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            ResourcesSort::Window => a.has_window.cmp(&b.has_window),
+        };
+        let primary = if desc { primary.reverse() } else { primary };
+        primary.then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    sorted.iter().map(|group| group.name.clone()).collect()
+}
+
 /// Consumers table with a frozen order while the user reads: once frozen,
-/// rows keep their place and only the values refresh; a button reorders.
-/// Clicking a row opens the group detail modal.
+/// rows keep their place and only the values refresh; a button or a
+/// header click reorders. Clicking a row opens the group detail modal.
 fn consumers_table(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Mayores consumidores").strong());
         if widgets::button98(
             ui,
-            "Ordenar ahora",
+            "Por memoria",
             egui::vec2(110.0, 20.0),
             live.snapshot.is_some(),
         ) {
             app.resources_order = None;
+            app.resources_sort = None;
         }
+        ui.label("(pulsa una cabecera para ordenar; el orden queda fijo mientras lees)");
     });
     let Some(snapshot) = &live.snapshot else {
         return;
@@ -143,91 +217,118 @@ fn consumers_table(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
         widgets::hint(ui, "La lista de procesos llegó vacía; reintentando.");
         return;
     }
-    // Freeze: keep names that still exist in place, append new ones.
-    let order = match &app.resources_order {
-        Some(order) => {
-            let mut frozen: Vec<String> = order
-                .iter()
-                .filter(|name| groups.iter().any(|g| g.name == **name))
-                .cloned()
-                .collect();
-            for group in &groups {
-                if !frozen.contains(&group.name) {
-                    frozen.push(group.name.clone());
+    // Ten rows fit flat; the tab scrolls as a whole, so this table
+    // needs no inner scroll area (which left a blank sunken box).
+    theme::sunken(ui, theme::PANEL_BG, true, |ui| {
+        use crate::gui::state::ResourcesSort;
+        // Columns stretch to the panel width: at a maximized window the
+        // old fixed widths stranded a white void on the right.
+        let extra = (ui.available_width() - 960.0).max(0.0);
+        let name_w = 520.0 + extra * 0.65;
+        let mem_w = 130.0 + extra * 0.35;
+        let columns = [
+            (name_w, "Nombre", Some(ResourcesSort::Name)),
+            (100.0, "Procesos", Some(ResourcesSort::Processes)),
+            (mem_w, "Memoria", Some(ResourcesSort::Memory)),
+            (110.0, "CPU", Some(ResourcesSort::Cpu)),
+            (100.0, "Ventana", Some(ResourcesSort::Window)),
+        ];
+        let table_w: f32 = columns.iter().map(|(width, _, _)| width).sum();
+        // Dark band behind the header, like every other tab's table.
+        let cursor = ui.cursor();
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(cursor.left(), cursor.top()),
+                egui::pos2(cursor.left() + table_w, cursor.top() + widgets::HEADER_H),
+            ),
+            0.0,
+            widgets::HEADER_BG,
+        );
+        ui.horizontal(|ui| {
+            for (width, title, key) in columns {
+                let Some(key) = key else {
+                    widgets::table_header_cell(ui, width, title, false, None);
+                    continue;
+                };
+                let arrow = (app.resources_sort == Some(key)).then_some(app.resources_sort_desc);
+                if widgets::table_header_cell(ui, width, title, true, arrow) {
+                    let desc = app.toggle_resources_sort(key);
+                    app.resources_order = Some(sorted_group_names(&groups, key, desc));
                 }
             }
-            frozen
-        }
-        None => {
-            let order: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
-            app.resources_order = Some(order.clone());
-            order
-        }
-    };
-    let mut ordered: Vec<&crate::domain::resources::ProcessGroup> = Vec::new();
-    for name in &order {
-        if let Some(group) = groups.iter().find(|g| &g.name == name) {
-            ordered.push(group);
-        }
-    }
-    theme::sunken(ui, theme::SUNKEN_BG, true, |ui| {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(220.0)
-            .show(ui, |ui| {
-                for (width, title) in [
-                    (210.0, "Nombre"),
-                    (80.0, "Procesos"),
-                    (90.0, "Memoria"),
-                    (90.0, "CPU"),
-                    (70.0, "Ventana"),
-                ] {
-                    widgets::table_header_cell(ui, width, title, false, None);
+        });
+        // Freeze: keep names that still exist in place, append new ones.
+        // Computed after the header, so a click applies in the same frame.
+        let order = match &app.resources_order {
+            Some(order) => {
+                let mut frozen: Vec<String> = order
+                    .iter()
+                    .filter(|name| groups.iter().any(|g| g.name == **name))
+                    .cloned()
+                    .collect();
+                for group in &groups {
+                    if !frozen.contains(&group.name) {
+                        frozen.push(group.name.clone());
+                    }
                 }
-                for group in ordered {
-                    let selected = app.resources_selected.as_deref() == Some(group.name.as_str());
-                    let response = ui
-                        .scope(|ui| {
-                            ui.horizontal(|ui| {
+                frozen
+            }
+            None => {
+                let order: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
+                app.resources_order = Some(order.clone());
+                order
+            }
+        };
+        let ordered: Vec<&crate::domain::resources::ProcessGroup> = order
+            .iter()
+            .filter_map(|name| groups.iter().find(|g| &g.name == name))
+            .collect();
+        for group in ordered {
+            let selected = app.resources_selected.as_deref() == Some(group.name.as_str());
+            // Selection painted before the row, so the text stays on top.
+            if selected {
+                let cursor = ui.cursor();
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(cursor.left_top(), egui::vec2(table_w, 18.0)),
+                    0.0,
+                    egui::Color32::from_rgb(0x00, 0x00, 0x80),
+                );
+            }
+            let response = ui
+                .horizontal(|ui| {
+                    widgets::table_cell(ui, name_w, 18.0, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(group.name.as_str()).color(
                                 if selected {
-                                    ui.visuals_mut().selection.bg_fill =
-                                        egui::Color32::from_rgb(0x00, 0x00, 0x80);
-                                }
-                                ui.set_min_width(540.0);
-                                widgets::table_cell(ui, 210.0, 18.0, |ui| {
-                                    ui.add(
-                                        egui::Label::new(group.name.as_str())
-                                            .wrap_mode(egui::TextWrapMode::Truncate),
-                                    );
-                                });
-                                widgets::table_cell(ui, 80.0, 18.0, |ui| {
-                                    ui.label(group.processes.to_string());
-                                });
-                                widgets::table_cell(ui, 90.0, 18.0, |ui| {
-                                    ui.label(crate::util::human(group.working_set));
-                                });
-                                widgets::table_cell(ui, 90.0, 18.0, |ui| {
-                                    ui.label(format!("{:.1} %", group.cpu_percent));
-                                });
-                                widgets::table_cell(ui, 70.0, 18.0, |ui| {
-                                    ui.label(if group.has_window { "sí" } else { "—" });
-                                });
-                            });
-                        })
-                        .response;
-                    if response.interact(egui::Sense::click()).clicked() {
-                        app.resources_selected = Some(group.name.clone());
-                        app.resources_group_detail = Some(group.name.clone());
-                    }
-                    if selected {
-                        ui.painter().rect_filled(
-                            response.rect,
-                            0.0,
-                            egui::Color32::from_rgb(0x00, 0x00, 0x80),
+                                    egui::Color32::WHITE
+                                } else {
+                                    theme::TEXT
+                                },
+                            ))
+                            .wrap_mode(egui::TextWrapMode::Truncate),
                         );
+                    });
+                    for (value, width) in [
+                        (group.processes.to_string(), 100.0),
+                        (es_human(group.working_set), mem_w),
+                        (format!("{} %", es_number(group.cpu_percent)), 110.0),
+                        (if group.has_window { "sí" } else { "—" }.to_string(), 100.0),
+                    ] {
+                        widgets::table_cell(ui, width, 18.0, |ui| {
+                            ui.label(egui::RichText::new(value).color(if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                theme::TEXT
+                            }));
+                        });
                     }
-                }
-            });
+                })
+                .response;
+            if response.interact(egui::Sense::click()).clicked() {
+                app.resources_selected = Some(group.name.clone());
+                app.resources_group_detail = Some(group.name.clone());
+            }
+        }
     });
 }
 
@@ -377,7 +478,7 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
             ui.label(egui::RichText::new(&insight.title).strong());
             ui.add_space(6.0);
             ui.label("Evidencia:");
-            theme::sunken(ui, theme::SUNKEN_BG, true, |ui| {
+            theme::sunken(ui, theme::PANEL_BG, true, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .max_height(180.0)
@@ -511,20 +612,36 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
             }
             ui.add_space(6.0);
             ui.label("Procesos del grupo:");
-            theme::sunken(ui, theme::SUNKEN_BG, true, |ui| {
+            theme::sunken(ui, theme::PANEL_BG, true, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .max_height(200.0)
                     .show(ui, |ui| {
-                        for (width, title) in [
+                        let columns = [
                             (60.0, "PID"),
                             (160.0, "Nombre"),
                             (90.0, "Memoria"),
                             (80.0, "CPU"),
                             (90.0, "Ventana"),
-                        ] {
-                            widgets::table_header_cell(ui, width, title, false, None);
-                        }
+                        ];
+                        let table_w: f32 = columns.iter().map(|(width, _)| width).sum();
+                        let cursor = ui.cursor();
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(cursor.left(), cursor.top()),
+                                egui::pos2(
+                                    cursor.left() + table_w,
+                                    cursor.top() + widgets::HEADER_H,
+                                ),
+                            ),
+                            0.0,
+                            widgets::HEADER_BG,
+                        );
+                        ui.horizontal(|ui| {
+                            for (width, title) in columns {
+                                widgets::table_header_cell(ui, width, title, false, None);
+                            }
+                        });
                         for member in &members {
                             ui.horizontal(|ui| {
                                 widgets::table_cell(ui, 60.0, 18.0, |ui| {
@@ -537,10 +654,10 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
                                     );
                                 });
                                 widgets::table_cell(ui, 90.0, 18.0, |ui| {
-                                    ui.label(crate::util::human(member.working_set));
+                                    ui.label(es_human(member.working_set));
                                 });
                                 widgets::table_cell(ui, 80.0, 18.0, |ui| {
-                                    ui.label(format!("{:.1} %", member.cpu_percent));
+                                    ui.label(format!("{} %", es_number(member.cpu_percent)));
                                 });
                                 widgets::table_cell(ui, 90.0, 18.0, |ui| {
                                     ui.label(if member.has_window { "sí" } else { "—" });
@@ -570,6 +687,77 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::domain::audit::{CloseKind, CloseResult};
+
+    #[test]
+    fn numbers_use_the_spanish_decimal_comma() {
+        assert_eq!(es_human(9 << 30), "9,0 GB");
+        assert_eq!(es_number(1.25), "1,2");
+        assert_eq!(es_number(0.0), "0,0");
+    }
+
+    #[test]
+    fn state_words_match_the_cli_glossary() {
+        use crate::domain::resources::PressureLevel;
+        let word = |level| {
+            chip_face(Pressure {
+                score: 0,
+                level,
+                confidence: crate::domain::assessment::Confidence::High,
+                commit_util: 0.0,
+                avail_util: 0.0,
+                paging_util: None,
+                estimated: false,
+            })
+            .0
+        };
+        assert_eq!(word(PressureLevel::Relaxed), "Holgado");
+        assert_eq!(word(PressureLevel::Watch), "Atención");
+        assert_eq!(word(PressureLevel::High), "Alta");
+        assert_eq!(word(PressureLevel::Critical), "Crítica");
+    }
+
+    #[test]
+    fn header_sort_orders_by_each_column_with_name_tiebreak() {
+        use crate::domain::resources::ProcessGroup;
+        use crate::gui::state::ResourcesSort;
+        let group = |name: &str, processes: u32, mb: u64, cpu: f32, window: bool| ProcessGroup {
+            name: name.into(),
+            exe: None,
+            processes,
+            working_set: mb << 20,
+            private_bytes: None,
+            cpu_percent: cpu,
+            has_window: window,
+            all_critical: false,
+        };
+        let groups = vec![
+            group("beta.exe", 2, 900, 5.0, false),
+            group("Alpha.exe", 9, 100, 5.0, true),
+            group("gamma.exe", 5, 500, 9.0, false),
+        ];
+        assert_eq!(
+            sorted_group_names(&groups, ResourcesSort::Name, false),
+            vec!["Alpha.exe", "beta.exe", "gamma.exe"]
+        );
+        assert_eq!(
+            sorted_group_names(&groups, ResourcesSort::Memory, true),
+            vec!["beta.exe", "gamma.exe", "Alpha.exe"]
+        );
+        // CPU tie at 5,0 %: the name decides, ascending even when the
+        // column itself is descending.
+        assert_eq!(
+            sorted_group_names(&groups, ResourcesSort::Cpu, true),
+            vec!["gamma.exe", "Alpha.exe", "beta.exe"]
+        );
+        assert_eq!(
+            sorted_group_names(&groups, ResourcesSort::Processes, false),
+            vec!["beta.exe", "gamma.exe", "Alpha.exe"]
+        );
+        assert_eq!(
+            sorted_group_names(&groups, ResourcesSort::Window, false),
+            vec!["beta.exe", "gamma.exe", "Alpha.exe"]
+        );
+    }
 
     #[test]
     fn session_change_labels_name_each_kind() {
