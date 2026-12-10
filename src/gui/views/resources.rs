@@ -256,6 +256,9 @@ fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
 /// the GUI arrives in Fase 4, after G3.
 fn sessions_and_history(live: &ResourcesLive, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("Sesión e historial").strong());
+    if let Some(message) = &live.interrupted {
+        ui.label(egui::RichText::new(message).color(theme::REVIEW_YELLOW));
+    }
     if live.sessions.is_empty() && live.audit.is_empty() {
         widgets::hint(ui, "Sin sesiones ni cierres registrados todavía.");
         return;

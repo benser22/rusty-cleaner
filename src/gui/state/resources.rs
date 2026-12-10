@@ -81,17 +81,29 @@ impl SessionSummary {
     }
 }
 
-/// Stored sessions, newest first. Unreadable manifests are skipped and
-/// left untouched by `storage::sessions::load_all`.
-fn load_sessions() -> Vec<SessionSummary> {
+/// Interrupted-session banner for a set of stored manifests (plan 6.6).
+/// Detection only: nothing is restored without the user seeing the panel.
+fn pending_banner(manifests: &[SessionManifest]) -> Option<String> {
+    crate::engine::session::orphan_message(&crate::engine::session::pending_summary(manifests))
+}
+
+/// Stored sessions, newest first, plus the interrupted-session banner.
+/// Unreadable manifests are skipped and left untouched by
+/// `storage::sessions::load_all`.
+fn load_sessions() -> (Vec<SessionSummary>, Option<String>) {
     crate::storage::sessions::default_dir()
         .map(|dir| {
-            let mut summaries: Vec<SessionSummary> = crate::storage::sessions::load_all(&dir)
+            let manifests: Vec<SessionManifest> = crate::storage::sessions::load_all(&dir)
                 .into_iter()
-                .map(|(_path, manifest)| SessionSummary::from_manifest(&manifest))
+                .map(|(_path, manifest)| manifest)
+                .collect();
+            let banner = pending_banner(&manifests);
+            let mut summaries: Vec<SessionSummary> = manifests
+                .iter()
+                .map(SessionSummary::from_manifest)
                 .collect();
             summaries.reverse();
-            summaries
+            (summaries, banner)
         })
         .unwrap_or_default()
 }
@@ -121,6 +133,8 @@ pub struct ResourcesLive {
     pub sessions: Vec<SessionSummary>,
     /// Latest close operations, newest first (read-only panel).
     pub audit: Vec<AuditEntry>,
+    /// Left-over notice when stored sessions survived the previous run.
+    pub interrupted: Option<String>,
 }
 
 /// Shared between the sampler thread and the paint thread.
@@ -181,6 +195,7 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
     let mut ticks_since_external = EXTERNAL_EVERY;
     let mut sessions: Vec<SessionSummary> = Vec::new();
     let mut audit: Vec<AuditEntry> = Vec::new();
+    let mut interrupted: Option<String> = None;
     let mut probe = match WindowsProbe::new() {
         Ok(probe) => probe,
         Err(_) => {
@@ -223,7 +238,7 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 ticks_since_external = 0;
                 external = crate::ports::system::read_external_context();
                 // Same cadence for the read-only session/history panel.
-                sessions = load_sessions();
+                (sessions, interrupted) = load_sessions();
                 audit = load_audit();
             }
             let exclusions = crate::storage::exclusions::default_path()
@@ -279,6 +294,7 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 history,
                 sessions: sessions.clone(),
                 audit: audit.clone(),
+                interrupted: interrupted.clone(),
             });
         }
         std::thread::sleep(if active {
@@ -310,6 +326,30 @@ mod tests {
         let live = ResourcesLive::default();
         assert!(live.sessions.is_empty());
         assert!(live.audit.is_empty());
+        assert!(live.interrupted.is_none());
+    }
+
+    #[test]
+    fn pending_banner_reports_stored_sessions_and_stays_quiet_when_none() {
+        use crate::domain::session::{BALANCED_GUID, SCHEMA_VERSION};
+        assert_eq!(pending_banner(&[]), None);
+        let manifest = SessionManifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: String::from("20261210-101403-bbbb"),
+            preset: String::from("custom"),
+            started_at: String::from("2026-12-10T10:14:03-03:00"),
+            expires_at: None,
+            changes: vec![crate::engine::session::power_change(
+                BALANCED_GUID,
+                "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+            )],
+        };
+        let banner = pending_banner(&[manifest]).unwrap();
+        assert!(
+            banner.starts_with("Sesión interrumpida: queda 1 cambio"),
+            "{banner}"
+        );
+        assert!(banner.contains("Nada se restauró solo"), "{banner}");
     }
 
     #[test]

@@ -48,6 +48,75 @@ pub fn change_from_adjust(
     }
 }
 
+/// What is still pending on disk, counted by kind. Every manifest that
+/// survived in `storage::sessions` at startup is pending: the previous
+/// run ended (cleanly or abruptly) without restoring it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingSummary {
+    pub sessions: usize,
+    pub changes: usize,
+    pub process_changes: usize,
+    pub power_plans: usize,
+}
+
+pub fn pending_summary(manifests: &[SessionManifest]) -> PendingSummary {
+    let mut summary = PendingSummary {
+        sessions: manifests.len(),
+        ..PendingSummary::default()
+    };
+    for manifest in manifests {
+        for change in &manifest.changes {
+            summary.changes += 1;
+            match change {
+                SessionChange::PowerPlan(_) => summary.power_plans += 1,
+                SessionChange::EfficiencyMode(_) | SessionChange::LowPriority(_) => {
+                    summary.process_changes += 1;
+                }
+            }
+        }
+    }
+    summary
+}
+
+/// The interrupted-session notice (plan section 6.6): it reports pending
+/// changes and states that nothing was restored on its own. `None` when
+/// nothing is pending.
+pub fn orphan_message(summary: &PendingSummary) -> Option<String> {
+    if summary.changes == 0 {
+        return None;
+    }
+    let heading = if summary.sessions == 1 {
+        "Sesión interrumpida"
+    } else {
+        "Sesiones interrumpidas"
+    };
+    let verb = if summary.changes == 1 {
+        "queda"
+    } else {
+        "quedan"
+    };
+    let noun = if summary.changes == 1 {
+        "cambio"
+    } else {
+        "cambios"
+    };
+    let mut detail = String::new();
+    if summary.process_changes > 0 || summary.power_plans > 0 {
+        let mut parts = Vec::new();
+        if summary.process_changes > 0 {
+            parts.push(format!("{} de procesos", summary.process_changes));
+        }
+        if summary.power_plans > 0 {
+            parts.push(format!("{} de plan de energía", summary.power_plans));
+        }
+        detail = format!(" ({})", parts.join("; "));
+    }
+    Some(format!(
+        "{heading}: {verb} {} {noun} por restaurar{detail}. Nada se restauró solo: revísalos en «Sesión e historial».",
+        summary.changes
+    ))
+}
+
 /// Builds the manifest entry after a power-plan change was applied.
 pub fn power_change(previous: &str, applied: &str) -> SessionChange {
     SessionChange::PowerPlan(PowerPlanAdjust {
@@ -610,6 +679,46 @@ mod tests {
         assert_eq!(report.restored(), 2);
         assert_eq!(report.changes[0].pid, Some(10));
         assert_eq!(report.changes[1].name, "Plan de energía");
+    }
+
+    #[test]
+    fn pending_summary_counts_sessions_and_changes_by_kind() {
+        let manifests = vec![
+            manifest(vec![
+                power_change(BALANCED, HIGH_PERF),
+                SessionChange::EfficiencyMode(adjust(10, 32, BELOW_NORMAL_PRIORITY_CLASS)),
+            ]),
+            manifest(vec![SessionChange::LowPriority(adjust(
+                20,
+                32,
+                BELOW_NORMAL_PRIORITY_CLASS,
+            ))]),
+        ];
+        let summary = pending_summary(&manifests);
+        assert_eq!(summary.sessions, 2);
+        assert_eq!(summary.changes, 3);
+        assert_eq!(summary.process_changes, 2);
+        assert_eq!(summary.power_plans, 1);
+        assert_eq!(
+            orphan_message(&summary).unwrap(),
+            "Sesiones interrumpidas: quedan 3 cambios por restaurar (2 de procesos; 1 de plan de energía). Nada se restauró solo: revísalos en «Sesión e historial»."
+        );
+    }
+
+    #[test]
+    fn orphan_message_is_none_without_pending_changes() {
+        assert_eq!(orphan_message(&PendingSummary::default()), None);
+        assert_eq!(pending_summary(&[]), PendingSummary::default());
+    }
+
+    #[test]
+    fn orphan_message_uses_the_singular_for_one_change() {
+        let manifests = vec![manifest(vec![power_change(BALANCED, HIGH_PERF)])];
+        let message = orphan_message(&pending_summary(&manifests)).unwrap();
+        assert_eq!(
+            message,
+            "Sesión interrumpida: queda 1 cambio por restaurar (1 de plan de energía). Nada se restauró solo: revísalos en «Sesión e historial»."
+        );
     }
 
     #[test]

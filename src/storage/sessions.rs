@@ -138,6 +138,16 @@ pub fn load_all(dir: &Path) -> Vec<(PathBuf, SessionManifest)> {
         .collect()
 }
 
+/// Every manifest still on disk, oldest first: the pending sessions the
+/// next startup must report (plan section 6.6). A run interrupted before
+/// restoring leaves its manifest here; nothing is applied silently.
+pub fn pending(dir: &Path) -> Vec<SessionManifest> {
+    load_all(dir)
+        .into_iter()
+        .map(|(_path, manifest)| manifest)
+        .collect()
+}
+
 /// Removes a manifest once every change was restored or expired. A failed
 /// restoration keeps it for the next attempt.
 pub fn remove(path: &Path) -> Result<(), SessionError> {
@@ -271,6 +281,19 @@ mod tests {
         let found = for_power_plan(tmp.path()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1.session_id, "20261209-101403-aaaa");
+    }
+
+    #[test]
+    fn a_manifest_left_by_an_abrupt_close_is_pending_on_the_next_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        save(tmp.path(), &manifest("20261209-101403-aaaa", 10)).unwrap();
+        // Simulation: the run ends without restoring or removing anything.
+        fs::write(tmp.path().join("20261209-101500-bbbb.json"), "{ roto").unwrap();
+
+        let pending = pending(tmp.path());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].session_id, "20261209-101403-aaaa");
+        assert!(tmp.path().join("20261209-101500-bbbb.json").exists());
     }
 
     #[test]
