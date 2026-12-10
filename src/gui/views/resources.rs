@@ -5,8 +5,8 @@
 use eframe::egui;
 
 use crate::domain::resources::{Pressure, PressureLevel};
-use crate::gui::state::resources::ResourcesLive;
-use crate::gui::state::App;
+use crate::gui::state::resources::{ResourcesLive, SessionSummary};
+use crate::gui::state::{App, ClosePrompt};
 use crate::gui::{theme, widgets};
 
 /// Thin bar: the sampling cadence and the read-only promise.
@@ -24,7 +24,7 @@ pub fn bar(app: &mut App, ctx: &egui::Context) {
                 }),
         )
         .show(ctx, |ui| {
-            ui.label("Muestreo cada 2 s. Solo lectura: esta pestaña no modifica nada.");
+            ui.label("Muestreo cada 2 s. Nada se modifica sin tu confirmación.");
         });
 }
 
@@ -49,7 +49,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(8.0);
             recommendations(app, &live, ui);
             ui.add_space(8.0);
-            sessions_and_history(&live, ui);
+            sessions_and_history(app, &live, ui);
             ui.add_space(12.0);
         });
 }
@@ -352,10 +352,10 @@ fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
     }
 }
 
-/// Read-only session and history panel: stored reversible sessions and the
-/// latest closes. No action runs from here yet (Fase 3); restoring from
-/// the GUI arrives in Fase 4, after G3.
-fn sessions_and_history(live: &ResourcesLive, ui: &mut egui::Ui) {
+/// Session and history panel: stored reversible sessions and the latest
+/// closes. Restoring asks for confirmation first and then replays the
+/// manifest in reverse; nothing else runs from here.
+fn sessions_and_history(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("Sesión e historial").strong());
     if let Some(message) = &live.interrupted {
         ui.label(egui::RichText::new(message).color(theme::REVIEW_YELLOW));
@@ -367,7 +367,12 @@ fn sessions_and_history(live: &ResourcesLive, ui: &mut egui::Ui) {
     if !live.sessions.is_empty() {
         ui.label("Sesiones guardadas:");
         for session in &live.sessions {
-            ui.label(format!("• {} — {}", session.session_id, session.started_at));
+            ui.horizontal(|ui| {
+                ui.label(format!("• {} — {}", session.session_id, session.started_at));
+                if widgets::button98(ui, "Restaurar…", egui::vec2(100.0, 22.0), !app.busy) {
+                    app.resources_restore_confirm = Some(session.session_id.clone());
+                }
+            });
             for change in &session.changes {
                 match change.pid {
                     Some(pid) => {
@@ -407,8 +412,116 @@ fn sessions_and_history(live: &ResourcesLive, ui: &mut egui::Ui) {
     }
     widgets::hint(
         ui,
-        "Solo lectura por ahora: restaurar una sesión llega en la fase 4.",
+        "Restaurar deshace solo estos cambios. Si un proceso ya no existe, caduca sin error; un estado cambiado por fuera no se pisa.",
     );
+}
+
+/// Lines of the restore confirmation: one per stored change.
+fn restore_plan_lines(session: &SessionSummary) -> Vec<String> {
+    session
+        .changes
+        .iter()
+        .map(|change| match change.pid {
+            Some(pid) => format!(
+                "{} (PID {}): {}",
+                change.name,
+                pid,
+                session_change_label(change.kind)
+            ),
+            None if change.detail.is_empty() => {
+                format!("{}: {}", change.name, session_change_label(change.kind))
+            }
+            None => format!(
+                "{}: {} ({})",
+                change.name,
+                session_change_label(change.kind),
+                change.detail
+            ),
+        })
+        .collect()
+}
+
+/// Confirmation modal for restoring one stored session (Fase 4). The
+/// engine revalidates every change; an expired process is not an error
+/// and a state changed outside the app is never overwritten.
+pub fn restore_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(session_id) = app.resources_restore_confirm.clone() else {
+        return;
+    };
+    let live = app.resources.read();
+    let Some(session) = live
+        .sessions
+        .iter()
+        .find(|session| session.session_id == session_id)
+        .cloned()
+    else {
+        app.resources_restore_confirm = None;
+        return;
+    };
+
+    let mut proceed = false;
+    let mut open = true;
+    let mut closed = false;
+    egui::Window::new(egui::RichText::new("Restaurar sesión").strong())
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .fixed_size(egui::vec2(460.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::default()
+                .fill(theme::PANEL_BG)
+                .stroke(egui::Stroke::new(
+                    2.0_f32,
+                    egui::Color32::from_rgb(0x40, 0x40, 0x40),
+                ))
+                .inner_margin(10.0),
+        )
+        .show(ctx, |ui| {
+            widgets::title_strip(ui, "Restaurar sesión");
+            ui.add_space(8.0);
+            ui.label(format!(
+                "Se desharán {} cambio(s) de la sesión {}.",
+                session.changes.len(),
+                session.session_id
+            ));
+            ui.add_space(6.0);
+            theme::sunken(ui, theme::SUNKEN_BG, false, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for line in restore_plan_lines(&session) {
+                            ui.add(egui::Label::new(line).truncate());
+                        }
+                    });
+            });
+            ui.add_space(8.0);
+            ui.label(
+                "Si un proceso ya no existe, su cambio caduca sin error. Si cambiaste algo por fuera, no se pisa. La sesión se borra solo si todo se pudo restaurar.",
+            );
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button98(ui, "Restaurar ahora", egui::vec2(130.0, 24.0), true) {
+                    proceed = true;
+                }
+                if widgets::button98(ui, "Cancelar", egui::vec2(0.0, 24.0), true) {
+                    closed = true;
+                }
+            });
+        });
+
+    closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if closed {
+        app.resources_restore_confirm = None;
+        return;
+    }
+    if proceed {
+        app.start_restore_session(ctx, session.session_id.clone());
+    } else if !open {
+        app.resources_restore_confirm = None;
+    }
 }
 
 fn session_change_label(kind: &str) -> &'static str {
@@ -441,8 +554,123 @@ fn close_result_label(result: crate::domain::audit::CloseResult) -> &'static str
     }
 }
 
+/// PID to offer for a graceful close: the process with a window and the
+/// largest memory. Foreground, critical and unreadable processes are
+/// skipped (S2-S4); the port revalidates everything again.
+fn close_target(live: &ResourcesLive, name: &str) -> Option<(u32, String)> {
+    let snapshot = live.snapshot.as_ref()?;
+    snapshot
+        .processes
+        .iter()
+        .filter(|process| {
+            process.name.eq_ignore_ascii_case(name)
+                && !process.is_foreground
+                && !process.critical
+                && !process.access_denied
+        })
+        .max_by_key(|process| {
+            (
+                process.has_window,
+                process.private_bytes.unwrap_or(process.working_set),
+            )
+        })
+        .map(|process| (process.pid, process.name.clone()))
+}
+
+/// Confirmation modal for closing one app (plan section 7.7): four fixed
+/// rows plus the evidence. Nothing is forced from here.
+pub fn close_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(prompt) = app.resources_close_confirm.clone() else {
+        return;
+    };
+    let live = app.resources.read();
+    let memory = live
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.processes.iter().find(|p| p.pid == prompt.pid))
+        .map(|process| process.working_set);
+
+    let mut proceed = false;
+    let mut open = true;
+    let mut closed = false;
+    egui::Window::new(egui::RichText::new("Cerrar app").strong())
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .fixed_size(egui::vec2(460.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::default()
+                .fill(theme::PANEL_BG)
+                .stroke(egui::Stroke::new(
+                    2.0_f32,
+                    egui::Color32::from_rgb(0x40, 0x40, 0x40),
+                ))
+                .inner_margin(10.0),
+        )
+        .show(ctx, |ui| {
+            widgets::title_strip(ui, "Cerrar app");
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(format!("{} (PID {})", prompt.name, prompt.pid)).strong());
+            ui.add_space(6.0);
+            for (title, text) in [
+                (
+                    "Qué hace",
+                    "Pide cerrar a cada ventana visible y espera hasta 10 s.",
+                ),
+                (
+                    "Qué no hace",
+                    "No fuerza el cierre, no borra archivos y no toca el primer plano.",
+                ),
+                (
+                    "Qué se pierde",
+                    "Lo que no hayas guardado; si la app pregunta, guarda antes de continuar.",
+                ),
+                (
+                    "Cómo vuelve",
+                    "Se reabre a mano; no se restaura el estado del documento.",
+                ),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("{title}:")).strong());
+                    ui.label(text);
+                });
+            }
+            ui.add_space(6.0);
+            let evidence = match memory {
+                Some(bytes) => {
+                    format!("Evidencia: {} en memoria ahora.", crate::util::human(bytes))
+                }
+                None => String::from("Evidencia: la app ya no está en la última lectura."),
+            };
+            ui.label(evidence);
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button98(ui, "Cerrar app", egui::vec2(110.0, 24.0), true) {
+                    proceed = true;
+                }
+                if widgets::button98(ui, "Cancelar", egui::vec2(0.0, 24.0), true) {
+                    closed = true;
+                }
+            });
+        });
+
+    closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if closed {
+        app.resources_close_confirm = None;
+        return;
+    }
+    if proceed {
+        app.start_close_app(ctx, prompt);
+    } else if !open {
+        app.resources_close_confirm = None;
+    }
+}
+
 /// Evidence modal of one recommendation (plan section 7.7): what it saw,
-/// what would happen if acted upon. Nothing executes from this dialog.
+/// what would happen if acted upon. Only closing an app has a button; the
+/// rest stays read-only for now.
 pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
     if app.resources_detail.is_none() {
         return;
@@ -454,6 +682,14 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
     let Some(insight) = live.insights.get(index) else {
         app.resources_detail = None;
         return;
+    };
+    let close = match insight.action.as_ref().map(|action| action.kind) {
+        Some(crate::domain::resources::ActionKind::CloseApp) => insight
+            .evidence
+            .get("name")
+            .and_then(|value| value.as_str())
+            .and_then(|name| close_target(&live, name)),
+        _ => None,
     };
     let mut open = true;
     let mut closed = false;
@@ -494,6 +730,12 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button98(ui, "Entendido", egui::vec2(110.0, 24.0), true) {
                     closed = true;
+                }
+                if let Some((pid, name)) = close.clone() {
+                    if widgets::button98(ui, "Cerrar app…", egui::vec2(120.0, 24.0), !app.busy) {
+                        app.resources_close_confirm = Some(ClosePrompt { name, pid });
+                        app.resources_detail = None;
+                    }
                 }
             });
         });
@@ -687,6 +929,7 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::domain::audit::{CloseKind, CloseResult};
+    use crate::gui::state::resources::SessionChangeSummary;
 
     #[test]
     fn numbers_use_the_spanish_decimal_comma() {
@@ -780,5 +1023,81 @@ mod tests {
             close_result_label(CloseResult::Denied),
             "acceso denegado; sin cambios"
         );
+    }
+
+    #[test]
+    fn restore_plan_lists_every_change_with_its_identity() {
+        let session = SessionSummary {
+            session_id: String::from("20261210-101403-aaaa"),
+            started_at: String::from("2026-12-10T10:14:03-03:00"),
+            preset: String::from("custom"),
+            changes: vec![
+                SessionChangeSummary {
+                    pid: Some(4120),
+                    name: String::from("slack.exe"),
+                    kind: "efficiency_mode",
+                    detail: String::new(),
+                },
+                SessionChangeSummary {
+                    pid: None,
+                    name: String::from("Plan de energía"),
+                    kind: "power_plan",
+                    detail: String::from("alto rendimiento → equilibrado"),
+                },
+            ],
+        };
+        let lines = restore_plan_lines(&session);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "slack.exe (PID 4120): modo eficiencia");
+        assert_eq!(
+            lines[1],
+            "Plan de energía: plan de energía (alto rendimiento → equilibrado)"
+        );
+    }
+
+    fn process(
+        pid: u32,
+        mb: u64,
+        window: bool,
+        foreground: bool,
+        critical: bool,
+    ) -> crate::domain::resources::ProcessFacts {
+        crate::domain::resources::ProcessFacts {
+            pid,
+            name: String::from("slack.exe"),
+            exe: Some(std::path::PathBuf::from(r"C:\Apps\slack.exe")),
+            working_set: mb << 20,
+            private_bytes: Some(mb << 20),
+            cpu_percent: 0.0,
+            start_time: 1,
+            session_id: Some(1),
+            has_window: window,
+            is_foreground: foreground,
+            critical,
+            access_denied: false,
+        }
+    }
+
+    #[test]
+    fn close_target_prefers_a_windowed_process_and_skips_protected_ones() {
+        let live = ResourcesLive {
+            snapshot: Some(crate::domain::resources::Snapshot {
+                tick_ms: 1,
+                memory: None,
+                cpu: None,
+                processes: vec![
+                    process(1, 900, true, true, false),
+                    process(2, 700, false, false, false),
+                    process(3, 500, true, false, false),
+                    process(4, 1200, true, false, true),
+                ],
+            }),
+            ..ResourcesLive::default()
+        };
+        assert_eq!(
+            close_target(&live, "SLACK.EXE"),
+            Some((3, String::from("slack.exe")))
+        );
+        assert_eq!(close_target(&live, "discord.exe"), None);
     }
 }

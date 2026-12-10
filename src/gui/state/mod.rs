@@ -92,6 +92,20 @@ pub enum Msg {
         moved_paths: Vec<String>,
         errors: Vec<String>,
     },
+    /// One stored session was replayed; the manifest leaves disk only
+    /// when nothing needs a retry.
+    SessionRestored {
+        session_id: String,
+        message: String,
+        needs_retry: bool,
+        error: Option<String>,
+    },
+    /// One graceful app close finished and was written to the history.
+    AppCloseDone {
+        name: String,
+        message: String,
+        error: Option<String>,
+    },
 }
 
 /// What the confirm dialog will actually do.
@@ -134,6 +148,13 @@ pub enum ResourcesSort {
     Memory,
     Cpu,
     Window,
+}
+
+/// One app close awaiting confirmation from the Rendimiento tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosePrompt {
+    pub name: String,
+    pub pid: u32,
 }
 
 /// Outcome of an analysis worker: findings, duplicate groups as
@@ -286,6 +307,10 @@ pub struct App {
     pub resources_selected: Option<String>,
     /// Group name shown in the group detail modal.
     pub resources_group_detail: Option<String>,
+    /// Session id awaiting restore confirmation in the Rendimiento tab.
+    pub resources_restore_confirm: Option<String>,
+    /// App close awaiting confirmation in the Rendimiento tab.
+    pub resources_close_confirm: Option<ClosePrompt>,
     /// One-shot guard: the sampler thread starts on the first visit.
     pub resources_sampler_started: bool,
 }
@@ -384,6 +409,8 @@ impl App {
             resources_sort_desc: false,
             resources_selected: None,
             resources_group_detail: None,
+            resources_restore_confirm: None,
+            resources_close_confirm: None,
         }
     }
 
@@ -405,6 +432,134 @@ impl App {
                 .active
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Restores one stored session in a worker thread: the engine replays
+    /// its changes in reverse and the manifest leaves disk only when
+    /// nothing needs a retry. The user already confirmed in the dialog.
+    pub fn start_restore_session(&mut self, ctx: &egui::Context, session_id: String) {
+        use crate::ports::actions::{WindowsPowerPlanControl, WindowsProcessControl};
+
+        self.resources_restore_confirm = None;
+        self.busy = true;
+        self.status = format!("Restaurando la sesión {session_id}…");
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dir = match crate::storage::sessions::default_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    let _ = tx.send(Msg::SessionRestored {
+                        session_id,
+                        message: format!("no se pudo leer la carpeta de sesiones: {error}"),
+                        needs_retry: true,
+                        error: None,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let msg = match crate::storage::sessions::find_by_id(&dir, &session_id) {
+                Some((path, manifest)) => {
+                    let report = crate::engine::session::restore(
+                        &WindowsProcessControl,
+                        &WindowsPowerPlanControl,
+                        &manifest,
+                    );
+                    // A failed change keeps the manifest for a retry.
+                    let removed = if report.needs_retry() {
+                        Ok(())
+                    } else {
+                        crate::storage::sessions::remove(&path)
+                    };
+                    Msg::SessionRestored {
+                        session_id,
+                        message: report.message(),
+                        needs_retry: report.needs_retry(),
+                        error: removed
+                            .err()
+                            .map(|error| format!("no se pudo borrar {}: {error}", path.display())),
+                    }
+                }
+                None => Msg::SessionRestored {
+                    session_id,
+                    message: String::from("ya no existe en la carpeta de sesiones."),
+                    needs_retry: false,
+                    error: None,
+                },
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// Asks one app to close gracefully (A2) in a worker thread. The port
+    /// revalidates identity, focus and criticality against fresh state, and
+    /// the result is written to the local audit trail either way.
+    pub fn start_close_app(&mut self, ctx: &egui::Context, prompt: ClosePrompt) {
+        use crate::domain::audit::{AuditEntry, CloseKind, SCHEMA_VERSION};
+        use crate::ports::actions::{
+            ProcessControl as _, WindowsAppControl, WindowsProcessControl,
+        };
+
+        self.resources_close_confirm = None;
+        self.busy = true;
+        self.status = format!("Pidiendo a {} que se cierre…", prompt.name);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let process = WindowsProcessControl;
+            let app = WindowsAppControl;
+            let seen = match process.target_state(prompt.pid) {
+                Ok(seen) if seen.name.eq_ignore_ascii_case(&prompt.name) => seen,
+                Ok(_) => {
+                    let _ = tx.send(Msg::AppCloseDone {
+                        name: prompt.name,
+                        message: String::from(
+                            "el PID ahora es otro programa: no se tocó nada. Vuelve a intentarlo.",
+                        ),
+                        error: None,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(error) => {
+                    let _ = tx.send(Msg::AppCloseDone {
+                        name: prompt.name,
+                        message: error.to_string(),
+                        error: None,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let outcome = crate::engine::actions::close_app(&process, &app, &seen, true);
+            let entry = AuditEntry {
+                schema_version: SCHEMA_VERSION,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                kind: CloseKind::CloseApp,
+                pid: seen.pid,
+                name: seen.name.clone(),
+                exe: seen.exe.clone(),
+                start_time: seen.start_time,
+                result: outcome.result,
+                message: outcome.message.clone(),
+            };
+            let error = match crate::storage::audit::default_path() {
+                Ok(path) => crate::storage::audit::append(&path, &entry)
+                    .err()
+                    .map(|error| format!("no se pudo escribir el historial: {error}")),
+                Err(error) => Some(format!("no se pudo resolver el historial: {error}")),
+            };
+            let _ = tx.send(Msg::AppCloseDone {
+                name: seen.name,
+                message: outcome.message,
+                error,
+            });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
     }
 
     pub fn load_whitelist(&self) -> Vec<String> {
@@ -1326,7 +1481,9 @@ impl App {
                     | Msg::BinStatus { .. }
                     | Msg::UninstallDone { .. }
                     | Msg::Analysis { .. }
-                    | Msg::AnalysisClean { .. }),
+                    | Msg::AnalysisClean { .. }
+                    | Msg::SessionRestored { .. }
+                    | Msg::AppCloseDone { .. }),
                 ) => {
                     terminal = Some(msg);
                     break;
@@ -1621,6 +1778,40 @@ impl App {
                         self.status = "Papelera de reciclaje vaciada.".into();
                     }
                 }
+            }
+            Some(Msg::SessionRestored {
+                session_id,
+                message,
+                needs_retry,
+                error,
+            }) => {
+                self.busy = false;
+                self.receiver = None;
+                // The sampler paints the new list on its next tick.
+                self.resources.request_reload();
+                let mut status = format!("Sesión {session_id}: {message}");
+                if needs_retry {
+                    status.push_str(" Queda guardada para reintentar.");
+                }
+                if let Some(error) = error {
+                    status.push_str(&format!(" Aviso: {error}."));
+                }
+                self.status = status;
+            }
+            Some(Msg::AppCloseDone {
+                name,
+                message,
+                error,
+            }) => {
+                self.busy = false;
+                self.receiver = None;
+                // The table and the history panel refresh on the next tick.
+                self.resources.request_reload();
+                let mut status = format!("{name}: {message}");
+                if let Some(error) = error {
+                    status.push_str(&format!(" Aviso: {error}."));
+                }
+                self.status = status;
             }
             None => {}
         }

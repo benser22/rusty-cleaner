@@ -144,6 +144,8 @@ pub struct ResourcesShared {
     pub active: AtomicBool,
     /// The sampler stops when the window closes.
     pub stop: AtomicBool,
+    /// Asks the sampler to reload sessions and history on its next tick.
+    pub reload: AtomicBool,
 }
 
 impl Default for ResourcesShared {
@@ -158,7 +160,13 @@ impl ResourcesShared {
             live: Mutex::new(ResourcesLive::default()),
             active: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            reload: AtomicBool::new(false),
         }
+    }
+
+    /// Reloads sessions and history on the next sample (after a restore).
+    pub fn request_reload(&self) {
+        self.reload.store(true, Ordering::Relaxed);
     }
 
     pub fn read(&self) -> ResourcesLive {
@@ -214,7 +222,12 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
             return;
         }
         let active = shared.active.load(Ordering::Relaxed);
-        if active || samples == 0 {
+        // A restore just finished: read the session list again now.
+        let reload = shared.reload.swap(false, Ordering::Relaxed);
+        if active || samples == 0 || reload {
+            if reload {
+                ticks_since_external = EXTERNAL_EVERY;
+            }
             samples += 1;
             tick += 1;
             let memory = probe.memory().ok();
@@ -329,6 +342,15 @@ mod tests {
         assert!(live.sessions.is_empty());
         assert!(live.audit.is_empty());
         assert!(live.interrupted.is_none());
+    }
+
+    #[test]
+    fn a_reload_request_is_consumed_once() {
+        let shared = ResourcesShared::new();
+        assert!(!shared.reload.swap(false, Ordering::Relaxed));
+        shared.request_reload();
+        assert!(shared.reload.swap(false, Ordering::Relaxed));
+        assert!(!shared.reload.swap(false, Ordering::Relaxed));
     }
 
     #[test]
