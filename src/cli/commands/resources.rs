@@ -978,6 +978,135 @@ fn print_restore_json(report: &RestoreReportJson) {
     println!("{}", serde_json::to_string(report).unwrap_or_default());
 }
 
+pub struct SessionListOptions {
+    pub json: bool,
+}
+
+fn session_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "efficiency_mode" => "modo eficiencia",
+        "low_priority" => "prioridad baja",
+        "power_plan" => "plan de energía",
+        _ => "ajuste reversible",
+    }
+}
+
+/// Text lines of the pending-session list, newest first.
+fn session_list_lines(manifests: &[SessionManifest]) -> Vec<String> {
+    if manifests.is_empty() {
+        return vec![String::from("Sin sesiones pendientes.")];
+    }
+    let mut lines = Vec::new();
+    let mut changes = 0usize;
+    for manifest in manifests.iter().rev() {
+        lines.push(format!(
+            "Sesión {} — {} ({}):",
+            manifest.session_id, manifest.started_at, manifest.preset
+        ));
+        for change in &manifest.changes {
+            changes += 1;
+            match change.process() {
+                Some(adjust) => lines.push(format!(
+                    "  {} (PID {}): {}",
+                    adjust.name,
+                    adjust.pid,
+                    session_kind_label(change.kind())
+                )),
+                None => {
+                    if let crate::domain::session::SessionChange::PowerPlan(adjust) = change {
+                        lines.push(format!(
+                            "  Plan de energía: {} → {}",
+                            adjust.previous, adjust.applied
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let session_noun = if manifests.len() == 1 {
+        "sesión"
+    } else {
+        "sesiones"
+    };
+    let change_noun = if changes == 1 { "cambio" } else { "cambios" };
+    lines.push(format!(
+        "{} {}, {} {change_noun} sin restaurar.",
+        manifests.len(),
+        session_noun,
+        changes
+    ));
+    lines
+}
+
+/// `resources session list`: read-only inventory of the stored session
+/// manifests that were never restored. Restoring stays in the
+/// efficiency/power-plan commands until the GUI session lands.
+pub fn run_session_list(options: &SessionListOptions) -> i32 {
+    let dir = match session_store::default_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            println!("{error}");
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    let manifests = session_store::pending(&dir);
+    if options.json {
+        let summary = crate::engine::session::pending_summary(&manifests);
+        let sessions: Vec<serde_json::Value> = manifests
+            .iter()
+            .rev()
+            .map(|manifest| {
+                let changes: Vec<serde_json::Value> = manifest
+                    .changes
+                    .iter()
+                    .map(|change| match change.process() {
+                        Some(adjust) => serde_json::json!({
+                            "kind": change.kind(),
+                            "pid": adjust.pid,
+                            "name": adjust.name,
+                            "exe": adjust.exe,
+                        }),
+                        None => match change {
+                            crate::domain::session::SessionChange::PowerPlan(adjust) => {
+                                serde_json::json!({
+                                    "kind": change.kind(),
+                                    "previous": adjust.previous,
+                                    "applied": adjust.applied,
+                                })
+                            }
+                            _ => serde_json::json!({ "kind": change.kind() }),
+                        },
+                    })
+                    .collect();
+                serde_json::json!({
+                    "session_id": manifest.session_id,
+                    "started_at": manifest.started_at,
+                    "preset": manifest.preset,
+                    "changes": changes,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "schema_version": 1,
+            "tool": "rusty-cleaner",
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+            "action": "list_sessions",
+            "ok": true,
+            "pending_sessions": summary.sessions,
+            "pending_changes": summary.changes,
+            "sessions": sessions,
+        });
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        for line in session_list_lines(&manifests) {
+            println!("{line}");
+        }
+    }
+    let _ = std::io::stdout().flush();
+    0
+}
+
 pub struct AdviseOptions {
     pub json: bool,
 }
@@ -1343,5 +1472,62 @@ mod tests {
         assert!(cut.chars().count() <= 24);
         assert!(cut.ends_with('…'));
         assert_eq!(truncate("corto", 24), "corto");
+    }
+
+    #[test]
+    fn session_list_lines_report_empty_and_pending_sessions() {
+        assert_eq!(session_list_lines(&[]), vec!["Sin sesiones pendientes."]);
+
+        use crate::domain::session::{
+            OnAppExit, PowerPlanAdjust, ProcessAdjust, SessionChange, ThrottlingState,
+            BALANCED_GUID, BELOW_NORMAL_PRIORITY_CLASS,
+        };
+        let adjust = ProcessAdjust {
+            pid: 4120,
+            name: String::from("slack.exe"),
+            exe: String::from(r"C:\Program Files\slack.exe"),
+            start_time: 134_409_475_230_000_000,
+            previous_priority: 32,
+            applied_priority: BELOW_NORMAL_PRIORITY_CLASS,
+            previous_throttling: ThrottlingState {
+                control: 0,
+                state: 0,
+            },
+            applied_throttling: ThrottlingState {
+                control: 1,
+                state: 1,
+            },
+            on_app_exit: OnAppExit::ExpiresWithProcess,
+        };
+        let manifest = SessionManifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: String::from("20261210-101403-aaaa"),
+            preset: String::from("custom"),
+            started_at: String::from("2026-12-10T10:14:03-03:00"),
+            expires_at: None,
+            changes: vec![
+                SessionChange::EfficiencyMode(adjust),
+                SessionChange::PowerPlan(PowerPlanAdjust {
+                    previous: BALANCED_GUID.into(),
+                    applied: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into(),
+                    on_app_exit: OnAppExit::Restore,
+                }),
+            ],
+        };
+        let lines = session_list_lines(&[manifest]);
+        assert!(
+            lines[0].starts_with("Sesión 20261210-101403-aaaa"),
+            "{:?}",
+            lines
+        );
+        assert_eq!(lines[1], "  slack.exe (PID 4120): modo eficiencia");
+        assert!(
+            lines[2].starts_with("  Plan de energía: 381b4222"),
+            "{:?}",
+            lines
+        );
+        assert_eq!(lines[3], "1 sesión, 2 cambios sin restaurar.");
+        assert_eq!(session_kind_label("power_plan"), "plan de energía");
+        assert_eq!(session_kind_label("otro"), "ajuste reversible");
     }
 }

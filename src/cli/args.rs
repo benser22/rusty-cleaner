@@ -201,6 +201,16 @@ impl ProcessSortArg {
     }
 }
 
+/// Subcommands of `resources session`; listing is read-only.
+#[derive(Subcommand, Debug)]
+pub enum SessionAction {
+    /// Pending sessions with their recorded changes
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Subcommands of `resources`; the read-only ones never ask for confirmation.
 #[derive(Subcommand, Debug)]
 pub enum ResourcesAction {
@@ -286,6 +296,11 @@ pub enum ResourcesAction {
         limit: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// Read-only list of pending sessions (manifests not yet restored)
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
     },
     /// Read-only list of running processes by memory or CPU
     Processes {
