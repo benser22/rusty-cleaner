@@ -636,6 +636,12 @@ mod tests {
             wsl_running_distros: Some(vec![String::from("Ubuntu")]),
             docker_running_containers: Some(Vec::new()),
             docker_up: Some(false),
+
+            startup_apps: Vec::new(),
+
+            pending_changes: 0,
+
+            pending_since: None,
         }
     }
 
@@ -927,6 +933,12 @@ mod tests {
             wsl_running_distros: Some(Vec::new()),
             docker_running_containers: Some(vec![String::from("postgres")]),
             docker_up: Some(true),
+
+            startup_apps: Vec::new(),
+
+            pending_changes: 0,
+
+            pending_since: None,
         };
         let control = FakeControl::new(seen.clone());
         let outcome = stop_wsl(&control, &seen, true);
@@ -948,6 +960,12 @@ mod tests {
             wsl_running_distros: Some(Vec::new()),
             docker_running_containers: Some(Vec::new()),
             docker_up: Some(true),
+
+            startup_apps: Vec::new(),
+
+            pending_changes: 0,
+
+            pending_since: None,
         };
         let control = FakeControl::new(context.clone());
         let outcome = stop_docker(&control, &context, true);

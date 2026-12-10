@@ -437,6 +437,12 @@ fn what_if(code: &crate::domain::resources::InsightCode) -> &'static str {
         PossibleLeak => {
             "Mostraría la curva de crecimiento para decidir reiniciar o reportar."
         }
+        StartupHeavy => {
+            "Abriría el detalle con el consumo; quitarlo del arranque se hace en la pantalla de arranque."
+        }
+        SessionPending => {
+            "Restauraría la sesión anterior; el botón llega a esta pestaña en la fase 4."
+        }
         WindowsScan | IndexerBusy => {
             "Es temporal: esperar. No se desactiva ningún servicio."
         }
@@ -444,7 +450,7 @@ fn what_if(code: &crate::domain::resources::InsightCode) -> &'static str {
             "Se explica y se continúa con el resto; nada se toca."
         }
         AllClear => "",
-        SessionPending | StartupHeavy | Unknown => "",
+        Unknown => "",
     }
 }
 

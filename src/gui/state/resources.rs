@@ -239,6 +239,8 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 external = crate::ports::system::read_external_context();
                 // Same cadence for the read-only session/history panel.
                 (sessions, interrupted) = load_sessions();
+                external.pending_changes = sessions.iter().map(|s| s.changes.len()).sum();
+                external.pending_since = sessions.first().map(|s| s.started_at.clone());
                 audit = load_audit();
             }
             let exclusions = crate::storage::exclusions::default_path()

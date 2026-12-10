@@ -1076,7 +1076,13 @@ pub fn run_advise(options: &AdviseOptions) -> i32 {
     let processes = probe.processes().unwrap_or_default();
     let snapshot = monitor::snapshot(0, memory, cpu, processes);
     let pressure = snapshot.memory.as_ref().and_then(monitor::pressure);
-    let external = crate::ports::system::read_external_context();
+    let mut external = crate::ports::system::read_external_context();
+    // Pending sessions are not the probe's business: read their manifests.
+    if let Ok(dir) = session_store::default_dir() {
+        let pending = session_store::pending(&dir);
+        external.pending_changes = crate::engine::session::pending_summary(&pending).changes;
+        external.pending_since = pending.last().map(|m| m.started_at.clone());
+    }
     let exclusions = crate::storage::exclusions::default_path()
         .map(|path| crate::storage::exclusions::load_from(&path))
         .unwrap_or_default();

@@ -724,6 +724,9 @@ mod tests {
             wsl_running_distros: Some(Vec::new()),
             docker_up: Some(false),
             docker_running_containers: None,
+            startup_apps: Vec::new(),
+            pending_changes: 0,
+            pending_since: None,
         };
         let fake = FakeControl {
             context: external.clone(),

@@ -181,7 +181,41 @@ pub fn read_external_context() -> crate::domain::resources::ExternalContext {
         wsl_running_distros: wsl_running_distros(),
         docker_running_containers: containers,
         docker_up: up,
+        startup_apps: read_startup_apps(),
+        // Filled by callers that read the session manifests (CLI, GUI):
+        // the ports layer does not lag storage behind it.
+        pending_changes: 0,
+        pending_since: None,
     }
+}
+
+/// Exe file names (lowercase) registered in the Run/RunOnce keys.
+/// Read-only; a registry hiccup yields an empty list, never an error.
+fn read_startup_apps() -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut apps: Vec<String> = Vec::new();
+    for entry in crate::ports::autostart::run_entries(&mut warnings) {
+        if let Some(name) = exe_name_from_command(&entry.command) {
+            if !apps.contains(&name) {
+                apps.push(name);
+            }
+        }
+    }
+    apps
+}
+
+/// Basename of the executable a Run command starts, when it is an `.exe`.
+/// Handles the quoted form (`"C:\...\app.exe" /flag`) and the bare one.
+fn exe_name_from_command(command: &str) -> Option<String> {
+    let command = command.trim();
+    let start = usize::from(command.starts_with('"'));
+    let token_end = command[start..]
+        .find(if start == 1 { '"' } else { ' ' })
+        .map(|index| index + start)
+        .unwrap_or(command.len());
+    let path = command[start..token_end].replace('/', "\\");
+    let name = path.rsplit('\\').next()?.to_ascii_lowercase();
+    name.ends_with(".exe").then_some(name)
 }
 
 /// `(up, containers)`: `None` when Docker is not installed; `Some(false)`
@@ -702,5 +736,36 @@ mod wmi_tests {
     fn wrap_delta_borrows_one_wrap() {
         assert_eq!(wrap_delta(3.0, 1.0), 2.0);
         assert_eq!(wrap_delta(1.0, 4_294_967_294.0), 3.0);
+    }
+
+    #[test]
+    fn exe_name_comes_from_quoted_and_bare_run_commands() {
+        assert_eq!(
+            exe_name_from_command(r#""C:\Program Files\Spotify\Spotify.exe" /min"#).as_deref(),
+            Some("spotify.exe")
+        );
+        assert_eq!(
+            exe_name_from_command(r"C:\Apps\Tool.EXE -silent").as_deref(),
+            Some("tool.exe")
+        );
+        assert_eq!(
+            exe_name_from_command("bareapp.exe").as_deref(),
+            Some("bareapp.exe")
+        );
+        assert_eq!(
+            exe_name_from_command("rundll32.exe shell32.dll").as_deref(),
+            Some("rundll32.exe")
+        );
+        assert_eq!(exe_name_from_command("notepad"), None);
+    }
+
+    #[test]
+    fn startup_apps_come_from_the_run_keys() {
+        // Real registry on this machine: the list may be empty on a clean
+        // system, but every reported name must be a lowercase .exe.
+        for name in read_startup_apps() {
+            assert!(name.ends_with(".exe"), "{name}");
+            assert_eq!(name, name.to_ascii_lowercase());
+        }
     }
 }

@@ -469,6 +469,15 @@ pub struct ExternalContext {
     pub docker_running_containers: Option<Vec<String>>,
     /// True when Docker's backend answered as up.
     pub docker_up: Option<bool>,
+    /// Lowercase exe names registered for automatic start (Run keys).
+    #[serde(default)]
+    pub startup_apps: Vec<String>,
+    /// Changes of stored sessions not yet restored (0 = none).
+    #[serde(default)]
+    pub pending_changes: usize,
+    /// `started_at` of the newest pending session, when known.
+    #[serde(default)]
+    pub pending_since: Option<String>,
 }
 
 #[cfg(test)]

@@ -115,6 +115,14 @@ pub fn evaluate(
         &mut insights,
     );
     possible_leak_rule(&snapshot.processes, history, now_epoch_secs, &mut insights);
+    startup_heavy_rule(
+        &snapshot.processes,
+        external,
+        now_epoch_secs,
+        exclusions,
+        &mut insights,
+    );
+    session_pending_rule(external, &mut insights);
     if let Some(cpu) = &snapshot.cpu {
         foreground_starved_rule(&snapshot.processes, cpu, now_epoch_secs, &mut insights);
         windows_scan_rule(&snapshot.processes, cpu, &mut insights);
@@ -689,6 +697,101 @@ fn possible_leak_rule(
         });
         break;
     }
+}
+
+/// `startup_heavy`: a startup app (plan 5.6) holding at least 500 MB.
+/// Only tells and links; removing the startup entry is the sibling
+/// screen's job, never this tab's.
+fn startup_heavy_rule(
+    processes: &[ProcessFacts],
+    external: &ExternalContext,
+    now_epoch_secs: u64,
+    exclusions: &Exclusions,
+    out: &mut Vec<Insight>,
+) {
+    if external.startup_apps.is_empty() {
+        return;
+    }
+    let startup: std::collections::HashSet<String> = external
+        .startup_apps
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut groups: std::collections::BTreeMap<String, (String, u64, usize)> =
+        std::collections::BTreeMap::new();
+    for process in processes
+        .iter()
+        .filter(|p| startup.contains(&p.name.to_ascii_lowercase()))
+        .filter(|p| eligible(p, now_epoch_secs))
+        .filter(|p| !exclusions.blocks(p))
+    {
+        let entry = groups
+            .entry(process.name.to_ascii_lowercase())
+            .or_insert_with(|| (process.name.clone(), 0, 0));
+        entry.1 += process.working_set;
+        entry.2 += 1;
+    }
+    let Some((name, total, count)) = groups
+        .into_values()
+        .filter(|(_, total, _)| *total >= 500 << 20)
+        .max_by_key(|(_, total, _)| *total)
+    else {
+        return;
+    };
+    let noun = if count == 1 { "proceso" } else { "procesos" };
+    out.push(Insight {
+        code: InsightCode::StartupHeavy,
+        confidence: Confidence::Medium,
+        title: format!(
+            "{name} arranca con Windows y mantiene {} en {count} {noun} tu sesión.",
+            gb_str(total)
+        ),
+        evidence: json!({
+            "name": name,
+            "memory_bytes": total,
+            "processes": count,
+            "startup": true,
+        }),
+        action: Some(ActionSuggestion {
+            kind: ActionKind::Inspect,
+            risk: ActionRisk::A1,
+        }),
+        priority: 50,
+    });
+}
+
+/// `session_pending`: a stored session was never restored (plan 5.6).
+/// The counts come from the caller, which read the manifests on disk.
+fn session_pending_rule(external: &ExternalContext, out: &mut Vec<Insight>) {
+    if external.pending_changes == 0 {
+        return;
+    }
+    let noun = if external.pending_changes == 1 {
+        "cambio"
+    } else {
+        "cambios"
+    };
+    let since = match &external.pending_since {
+        Some(started_at) => format!(" desde {started_at}"),
+        None => String::new(),
+    };
+    out.push(Insight {
+        code: InsightCode::SessionPending,
+        confidence: Confidence::High,
+        title: format!(
+            "Quedan {} {noun} de una sesión anterior sin restaurar{since}.",
+            external.pending_changes
+        ),
+        evidence: json!({
+            "changes": external.pending_changes,
+            "since": external.pending_since,
+        }),
+        action: Some(ActionSuggestion {
+            kind: ActionKind::RestoreSession,
+            risk: ActionRisk::A1,
+        }),
+        priority: 80,
+    });
 }
 
 fn sampling_denied_rule(processes: &[ProcessFacts], out: &mut Vec<Insight>) {
@@ -1295,6 +1398,94 @@ mod tests {
         let mut sorted = priorities.clone();
         sorted.sort_by(|a, b| b.cmp(a));
         assert_eq!(priorities, sorted);
+    }
+
+    #[test]
+    fn startup_heavy_fires_only_for_a_heavy_startup_app() {
+        let mut external = no_external();
+        external.startup_apps = vec![String::from("spotify.exe")];
+        let heavy = snapshot(vec![process(9, "Spotify.exe", 600, 0.0, 3600)]);
+        let insights = evaluate(&heavy, None, &Exclusions::default(), &external, &[], now());
+        let insight = insights
+            .iter()
+            .find(|i| i.code == InsightCode::StartupHeavy)
+            .expect("heavy startup app must be reported");
+        assert_eq!(insight.confidence, Confidence::Medium);
+        assert!(insight.title.contains("Spotify.exe"), "{}", insight.title);
+
+        // Same consumption, but not registered for automatic start.
+        let not_startup = snapshot(vec![process(9, "notepad.exe", 600, 0.0, 3600)]);
+        let insights = evaluate(
+            &not_startup,
+            None,
+            &Exclusions::default(),
+            &external,
+            &[],
+            now(),
+        );
+        assert!(!insights.iter().any(|i| i.code == InsightCode::StartupHeavy));
+
+        // Startup app but too light, excluded, or younger than five minutes.
+        let light = snapshot(vec![process(9, "spotify.exe", 100, 0.0, 3600)]);
+        assert!(
+            !evaluate(&light, None, &Exclusions::default(), &external, &[], now())
+                .iter()
+                .any(|i| i.code == InsightCode::StartupHeavy)
+        );
+        let excluded = Exclusions {
+            apps: vec![String::from("spotify.exe")],
+            exes: Vec::new(),
+        };
+        assert!(!evaluate(&heavy, None, &excluded, &external, &[], now())
+            .iter()
+            .any(|i| i.code == InsightCode::StartupHeavy));
+        let young = snapshot(vec![process(9, "spotify.exe", 600, 0.0, 120)]);
+        assert!(
+            !evaluate(&young, None, &Exclusions::default(), &external, &[], now())
+                .iter()
+                .any(|i| i.code == InsightCode::StartupHeavy)
+        );
+    }
+
+    #[test]
+    fn session_pending_fires_only_when_changes_wait_restore() {
+        let calm = snapshot(vec![process(1, "notepad.exe", 30, 0.0, 3600)]);
+        let mut external = no_external();
+        external.pending_changes = 2;
+        external.pending_since = Some(String::from("2026-12-09T10:14:03-03:00"));
+        let insights = evaluate(&calm, None, &Exclusions::default(), &external, &[], now());
+        let insight = insights
+            .iter()
+            .find(|i| i.code == InsightCode::SessionPending)
+            .expect("pending session must be reported");
+        assert_eq!(insight.confidence, Confidence::High);
+        assert!(insight.title.contains("2 cambios"), "{}", insight.title);
+        assert_eq!(
+            insight.action.as_ref().map(|a| a.kind),
+            Some(ActionKind::RestoreSession)
+        );
+        assert_eq!(insight.evidence["changes"], 2);
+
+        let mut quiet = no_external();
+        quiet.pending_changes = 1;
+        let insights = evaluate(&calm, None, &Exclusions::default(), &quiet, &[], now());
+        let insight = insights
+            .iter()
+            .find(|i| i.code == InsightCode::SessionPending)
+            .expect("one pending change must be reported");
+        assert!(insight.title.contains("1 cambio"), "{}", insight.title);
+
+        let insights = evaluate(
+            &calm,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now(),
+        );
+        assert!(!insights
+            .iter()
+            .any(|i| i.code == InsightCode::SessionPending));
     }
 
     #[test]
