@@ -108,6 +108,22 @@ pub fn for_pid(dir: &Path, pid: u32) -> Result<Vec<(PathBuf, SessionManifest)>, 
     Ok(found)
 }
 
+/// Every readable manifest, oldest first. Used by the read-only session
+/// panel; a corrupt file is skipped with a warning and left untouched.
+pub fn load_all(dir: &Path) -> Vec<(PathBuf, SessionManifest)> {
+    list(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|path| match load(&path) {
+            Ok(manifest) => Some((path, manifest)),
+            Err(error) => {
+                eprintln!("aviso: no se pudo leer {}: {error}", path.display());
+                None
+            }
+        })
+        .collect()
+}
+
 /// Removes a manifest once every change was restored or expired. A failed
 /// restoration keeps it for the next attempt.
 pub fn remove(path: &Path) -> Result<(), SessionError> {
@@ -222,5 +238,19 @@ mod tests {
         remove(&path).unwrap();
         assert!(!path.exists());
         assert!(list(tmp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_all_returns_readable_manifests_oldest_first() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        save(tmp.path(), &manifest("20261209-101500-bbbb", 20)).unwrap();
+        save(tmp.path(), &manifest("20261209-101403-aaaa", 10)).unwrap();
+        fs::write(tmp.path().join("20261209-101600-cccc.json"), "{ roto").unwrap();
+
+        let all = load_all(tmp.path());
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].1.session_id, "20261209-101403-aaaa");
+        assert_eq!(all[1].1.session_id, "20261209-101500-bbbb");
+        assert!(tmp.path().join("20261209-101600-cccc.json").exists());
     }
 }

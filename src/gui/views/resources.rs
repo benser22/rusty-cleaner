@@ -36,6 +36,8 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
     consumers_table(app, &live, ui);
     ui.add_space(8.0);
     recommendations(app, &live, ui);
+    ui.add_space(8.0);
+    sessions_and_history(&live, ui);
 }
 
 fn chip_and_bars(ui: &mut egui::Ui, live: &ResourcesLive) {
@@ -246,6 +248,79 @@ fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
                 app.resources_detail = Some(index);
             }
         });
+    }
+}
+
+/// Read-only session and history panel: stored reversible sessions and the
+/// latest closes. No action runs from here yet (Fase 3); restoring from
+/// the GUI arrives in Fase 4, after G3.
+fn sessions_and_history(live: &ResourcesLive, ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("Sesión e historial").strong());
+    if live.sessions.is_empty() && live.audit.is_empty() {
+        widgets::hint(ui, "Sin sesiones ni cierres registrados todavía.");
+        return;
+    }
+    if !live.sessions.is_empty() {
+        ui.label("Sesiones guardadas:");
+        for session in &live.sessions {
+            ui.label(format!("• {} — {}", session.session_id, session.started_at));
+            for change in &session.changes {
+                ui.label(format!(
+                    "    {} (PID {}): {}",
+                    change.name,
+                    change.pid,
+                    session_change_label(change.kind)
+                ));
+            }
+        }
+    }
+    if !live.audit.is_empty() {
+        ui.label("Últimos cierres:");
+        for entry in &live.audit {
+            ui.label(format!(
+                "• {} (PID {}): {} — {}",
+                entry.name,
+                entry.pid,
+                close_kind_label(entry.kind),
+                close_result_label(entry.result)
+            ));
+            if !entry.message.trim().is_empty() {
+                ui.label(format!("    {}", entry.message));
+            }
+        }
+    }
+    widgets::hint(
+        ui,
+        "Solo lectura por ahora: restaurar una sesión llega en la fase 4.",
+    );
+}
+
+fn session_change_label(kind: &str) -> &'static str {
+    match kind {
+        "efficiency_mode" => "modo eficiencia",
+        "low_priority" => "prioridad baja",
+        _ => "ajuste reversible",
+    }
+}
+
+fn close_kind_label(kind: crate::domain::audit::CloseKind) -> &'static str {
+    match kind {
+        crate::domain::audit::CloseKind::CloseApp => "cierre amable",
+        crate::domain::audit::CloseKind::ForceClose => "cierre forzado",
+    }
+}
+
+fn close_result_label(result: crate::domain::audit::CloseResult) -> &'static str {
+    use crate::domain::audit::CloseResult::*;
+    match result {
+        Closed => "cerrada",
+        MinimizedToTray => "quedó en la bandeja",
+        NoWindow => "sin ventana visible",
+        Refused => "rechazado",
+        Stale => "cambió de estado; sin cambios",
+        Denied => "acceso denegado; sin cambios",
+        Expired => "ya no existía",
+        Failed => "sigue en ejecución",
     }
 }
 
@@ -466,5 +541,33 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
     closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if closed || !open {
         app.resources_group_detail = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::audit::{CloseKind, CloseResult};
+
+    #[test]
+    fn session_change_labels_name_each_kind() {
+        assert_eq!(session_change_label("efficiency_mode"), "modo eficiencia");
+        assert_eq!(session_change_label("low_priority"), "prioridad baja");
+        assert_eq!(session_change_label("otro"), "ajuste reversible");
+    }
+
+    #[test]
+    fn close_labels_cover_graceful_forced_and_outcomes() {
+        assert_eq!(close_kind_label(CloseKind::CloseApp), "cierre amable");
+        assert_eq!(close_kind_label(CloseKind::ForceClose), "cierre forzado");
+        assert_eq!(close_result_label(CloseResult::Closed), "cerrada");
+        assert_eq!(
+            close_result_label(CloseResult::MinimizedToTray),
+            "quedó en la bandeja"
+        );
+        assert_eq!(
+            close_result_label(CloseResult::Denied),
+            "acceso denegado; sin cambios"
+        );
     }
 }

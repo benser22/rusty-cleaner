@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::domain::audit::AuditEntry;
 use crate::domain::resources::{Insight, Pressure, PressureTracker, Snapshot};
+use crate::domain::session::SessionManifest;
 use crate::engine::{advice, monitor};
 use crate::ports::system::{SystemProbe, WindowsProbe};
 
@@ -16,6 +18,68 @@ const ACTIVE_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 /// External context (`wsl -l --running`, `docker ps`) refresh cadence.
 const EXTERNAL_EVERY: u32 = 8;
+
+/// How many audit entries the read-only history panel shows.
+const HISTORY_LIMIT: usize = 10;
+
+/// One reversible change inside a session summary (read-only panel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionChangeSummary {
+    pub pid: u32,
+    pub name: String,
+    /// `efficiency_mode` or `low_priority` (see `SessionChange::kind`).
+    pub kind: &'static str,
+}
+
+/// Read-only view of one stored session manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub started_at: String,
+    pub preset: String,
+    pub changes: Vec<SessionChangeSummary>,
+}
+
+impl SessionSummary {
+    pub fn from_manifest(manifest: &SessionManifest) -> Self {
+        SessionSummary {
+            session_id: manifest.session_id.clone(),
+            started_at: manifest.started_at.clone(),
+            preset: manifest.preset.clone(),
+            changes: manifest
+                .changes
+                .iter()
+                .map(|change| SessionChangeSummary {
+                    pid: change.process().pid,
+                    name: change.process().name.clone(),
+                    kind: change.kind(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Stored sessions, newest first. Unreadable manifests are skipped and
+/// left untouched by `storage::sessions::load_all`.
+fn load_sessions() -> Vec<SessionSummary> {
+    crate::storage::sessions::default_dir()
+        .map(|dir| {
+            let mut summaries: Vec<SessionSummary> = crate::storage::sessions::load_all(&dir)
+                .into_iter()
+                .map(|(_path, manifest)| SessionSummary::from_manifest(&manifest))
+                .collect();
+            summaries.reverse();
+            summaries
+        })
+        .unwrap_or_default()
+}
+
+/// Newest audit entries for the read-only panel; a missing file is empty.
+fn load_audit() -> Vec<AuditEntry> {
+    crate::storage::audit::default_path()
+        .map(|path| crate::storage::audit::load_recent(&path, HISTORY_LIMIT))
+        .unwrap_or_default()
+}
 
 /// Everything the view needs for one frame.
 #[derive(Default, Clone)]
@@ -31,6 +95,10 @@ pub struct ResourcesLive {
     pub tick: u64,
     /// Last 5 minutes of top-30 observations (plan section 5.5).
     pub history: std::sync::Arc<Vec<crate::domain::resources::TrendSample>>,
+    /// Stored reversible sessions, newest first (read-only panel).
+    pub sessions: Vec<SessionSummary>,
+    /// Latest close operations, newest first (read-only panel).
+    pub audit: Vec<AuditEntry>,
 }
 
 /// Shared between the sampler thread and the paint thread.
@@ -89,6 +157,8 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
         std::collections::VecDeque::new();
     let mut external = crate::domain::resources::ExternalContext::default();
     let mut ticks_since_external = EXTERNAL_EVERY;
+    let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut audit: Vec<AuditEntry> = Vec::new();
     let mut probe = match WindowsProbe::new() {
         Ok(probe) => probe,
         Err(_) => {
@@ -130,6 +200,9 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
             if ticks_since_external >= EXTERNAL_EVERY {
                 ticks_since_external = 0;
                 external = crate::ports::system::read_external_context();
+                // Same cadence for the read-only session/history panel.
+                sessions = load_sessions();
+                audit = load_audit();
             }
             let exclusions = crate::storage::exclusions::default_path()
                 .map(|path| crate::storage::exclusions::load_from(&path))
@@ -182,6 +255,8 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 error: None,
                 tick,
                 history,
+                sessions: sessions.clone(),
+                audit: audit.clone(),
             });
         }
         std::thread::sleep(if active {
@@ -206,5 +281,51 @@ mod tests {
         start_sampler(&shared);
         // The sampler exits at once; the state stays untouched.
         assert!(shared.read().snapshot.is_none());
+    }
+
+    #[test]
+    fn live_state_starts_without_sessions_or_history() {
+        let live = ResourcesLive::default();
+        assert!(live.sessions.is_empty());
+        assert!(live.audit.is_empty());
+    }
+
+    #[test]
+    fn a_summary_keeps_the_session_identity_and_its_changes() {
+        use crate::domain::session::{
+            OnAppExit, ProcessAdjust, SessionChange, ThrottlingState, SCHEMA_VERSION,
+        };
+        let adjust = ProcessAdjust {
+            pid: 4120,
+            name: String::from("slack.exe"),
+            exe: String::from(r"C:\Program Files\slack.exe"),
+            start_time: 134_409_475_230_000_000,
+            previous_priority: 32,
+            applied_priority: 32,
+            previous_throttling: ThrottlingState {
+                control: 0,
+                state: 0,
+            },
+            applied_throttling: ThrottlingState {
+                control: 1,
+                state: 1,
+            },
+            on_app_exit: OnAppExit::ExpiresWithProcess,
+        };
+        let manifest = SessionManifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: String::from("20261210-101403-aaaa"),
+            preset: String::from("custom"),
+            started_at: String::from("2026-12-10T10:14:03-03:00"),
+            expires_at: None,
+            changes: vec![SessionChange::EfficiencyMode(adjust)],
+        };
+        let summary = SessionSummary::from_manifest(&manifest);
+        assert_eq!(summary.session_id, "20261210-101403-aaaa");
+        assert_eq!(summary.started_at, "2026-12-10T10:14:03-03:00");
+        assert_eq!(summary.changes.len(), 1);
+        assert_eq!(summary.changes[0].pid, 4120);
+        assert_eq!(summary.changes[0].name, "slack.exe");
+        assert_eq!(summary.changes[0].kind, "efficiency_mode");
     }
 }
