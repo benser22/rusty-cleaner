@@ -666,10 +666,10 @@ fn possible_leak_rule(
             code: InsightCode::PossibleLeak,
             confidence: Confidence::Medium,
             title: format!(
-                "{} ha crecido {} (+{} %) en {} min con CPU baja. Reiniciar la app lo recupera; si vuelve a crecer igual de rápido, repórtalo.",
+                "{} ha crecido {:.0} MB (+{:.0} %) en {} min con CPU baja. Reiniciar la app lo recupera; si vuelve a crecer igual de rápido, repórtalo.",
                 candidate.name.trim_end_matches(".exe"),
-                format!("{:.0} MB", trend.growth_mb).replace('.', ","),
-                format!("{:.0}", trend.growth_pct),
+                trend.growth_mb,
+                trend.growth_pct,
                 trend.window_min
             ),
             evidence: json!({
