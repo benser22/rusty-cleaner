@@ -33,6 +33,9 @@ pub enum ActionError {
     /// Windows marks it critical (S2).
     #[error("es un proceso crítico: no se toca")]
     Critical,
+    /// The process is in the foreground (S3: focus wins).
+    #[error("es el proceso en primer plano: no se toca")]
+    Foreground,
     /// The build cannot read the EcoQoS state (S7: read before writing).
     #[error("Windows no expone el estado de eficiencia de ese proceso; no se aplica el cambio")]
     Unsupported,
@@ -49,6 +52,8 @@ pub struct ProcessTarget {
     pub start_time: u64,
     /// True when Windows marks the process critical (S2: never touch).
     pub critical: bool,
+    /// True when the process owns the foreground window (S3).
+    pub foreground: bool,
 }
 
 /// Previous state of one process, read before writing (S7: read first).
@@ -80,6 +85,21 @@ pub trait ProcessControl {
 use crate::domain::session::{
     BELOW_NORMAL_PRIORITY_CLASS, THROTTLING_CONTROL_ON, THROTTLING_STATE_ON,
 };
+use std::time::Duration;
+
+/// Close operations on one app (A2 graceful, A3 forced). Kept apart from
+/// `ProcessControl`: closing is not a reversible adjustment.
+pub trait AppControl {
+    /// Sends `WM_CLOSE` to every visible top-level window of the target.
+    /// Returns how many windows were asked to close (0 = no window visible).
+    fn close_windows(&self, target: &ProcessTarget) -> Result<usize, ActionError>;
+    /// Waits until the process is gone or the timeout expires. A reused pid
+    /// counts as gone: the process that was closed no longer exists.
+    fn wait_for_exit(&self, target: &ProcessTarget, timeout: Duration)
+        -> Result<bool, ActionError>;
+    /// `TerminateProcess` (A3): the caller already confirmed the data loss.
+    fn force_close(&self, target: &ProcessTarget) -> Result<(), ActionError>;
+}
 
 /// Read/act on external services. Reads are cheap and may run any time;
 /// stops are A2 and always explicit.
@@ -125,13 +145,18 @@ impl ExternalControl for WindowsControl {
 pub struct WindowsProcessControl;
 
 mod process_api {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, GetPriorityClass, GetProcessInformation, GetProcessTimes,
         IsProcessCritical, OpenProcess, ProcessPowerThrottling, QueryFullProcessImageNameW,
-        SetPriorityClass, SetProcessInformation, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
-        PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        SetPriorityClass, SetProcessInformation, TerminateProcess, PROCESS_ACCESS_RIGHTS,
+        PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+        PROCESS_TERMINATE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
+        SendMessageTimeoutW, GWL_EXSTYLE, SMTO_ABORTIFHUNG, WM_CLOSE, WS_EX_TOOLWINDOW,
     };
 
     /// Read-only access for identity, priority and throttling reads.
@@ -281,6 +306,84 @@ mod process_api {
             .map_err(|_| crate::ports::actions::ActionError::Denied)
         }
     }
+
+    unsafe extern "system" fn collect_target_window(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> windows::core::BOOL {
+        if !IsWindowVisible(hwnd).as_bool()
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW.0 as isize) != 0
+        {
+            return true.into();
+        }
+        let mut pid = 0_u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let (target, windows) = &mut *(lparam.0 as *mut (u32, Vec<HWND>));
+        if pid == *target {
+            windows.push(hwnd);
+        }
+        true.into()
+    }
+
+    /// Visible top-level windows of one process, tool windows excluded. The
+    /// callback only runs during `EnumWindows`, so the pointer stays valid.
+    pub fn windows_of(pid: u32) -> Vec<HWND> {
+        let mut collected: (u32, Vec<HWND>) = (pid, Vec::new());
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_target_window),
+                LPARAM(&mut collected as *mut _ as isize),
+            );
+        }
+        collected.1
+    }
+
+    /// Sends `WM_CLOSE` and waits up to two seconds: an app showing its save
+    /// dialog is the desired behaviour (S5), not a failure. A timeout is not
+    /// an error either: the caller waits for the process afterwards.
+    pub fn request_close(hwnd: HWND) {
+        let _ = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                2_000,
+                None,
+            )
+        };
+    }
+
+    /// True when the process exited or the pid now runs another program.
+    /// A handle we cannot open is not proof of exit, so it counts as alive.
+    pub fn is_gone(target: &crate::ports::actions::ProcessTarget) -> bool {
+        let handle = match OwnedHandle::open(target.pid, query_access()) {
+            Ok(handle) => handle,
+            Err(crate::ports::actions::ActionError::Expired) => return true,
+            Err(_) => return false,
+        };
+        match identity(handle.raw()) {
+            Ok((exe, start_time, _)) => exe != target.exe || start_time != target.start_time,
+            Err(crate::ports::actions::ActionError::Expired) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn terminate(
+        target: &crate::ports::actions::ProcessTarget,
+    ) -> Result<(), crate::ports::actions::ActionError> {
+        let handle = OwnedHandle::open(
+            target.pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+        )?;
+        let (exe, start_time, _) = identity(handle.raw())?;
+        if exe != target.exe || start_time != target.start_time {
+            return Err(crate::ports::actions::ActionError::Reused);
+        }
+        unsafe { TerminateProcess(handle.raw(), 1) }
+            .map_err(|_| crate::ports::actions::ActionError::Denied)
+    }
 }
 
 impl ProcessControl for WindowsProcessControl {
@@ -300,6 +403,7 @@ impl ProcessControl for WindowsProcessControl {
             exe,
             start_time,
             critical,
+            foreground: crate::ports::system::foreground_pid() == Some(pid),
         })
     }
 
@@ -358,6 +462,43 @@ impl ProcessControl for WindowsProcessControl {
         }
         let (control, state) = process_api::throttling(handle.raw())?;
         Ok(control == THROTTLING_CONTROL_ON && state == THROTTLING_STATE_ON)
+    }
+}
+
+/// Windows adapter of the close port. `WM_CLOSE` is A2 and `TerminateProcess`
+/// is A3; the engine owns the policy and the confirmation.
+pub struct WindowsAppControl;
+
+impl AppControl for WindowsAppControl {
+    fn close_windows(&self, target: &ProcessTarget) -> Result<usize, ActionError> {
+        let windows = process_api::windows_of(target.pid);
+        // Every visible window is asked, even if it does not answer within
+        // two seconds: a busy app still received the request.
+        for window in &windows {
+            process_api::request_close(*window);
+        }
+        Ok(windows.len())
+    }
+
+    fn wait_for_exit(
+        &self,
+        target: &ProcessTarget,
+        timeout: Duration,
+    ) -> Result<bool, ActionError> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if process_api::is_gone(target) {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn force_close(&self, target: &ProcessTarget) -> Result<(), ActionError> {
+        process_api::terminate(target)
     }
 }
 

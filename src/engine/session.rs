@@ -238,6 +238,7 @@ mod tests {
                 exe: slot.exe.clone(),
                 start_time: slot.start_time,
                 critical: false,
+                foreground: false,
             })
         }
 
@@ -419,6 +420,7 @@ mod tests {
             exe: r"C:\apps\app10.exe".into(),
             start_time: 1_010,
             critical: false,
+            foreground: false,
         };
         let prior = PriorState {
             priority_class: 32,

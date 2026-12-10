@@ -2,11 +2,13 @@
 //! validates against fresh state and runs exactly one operation; the
 //! caller owns the confirmation and the reporting.
 
+use crate::domain::audit::CloseResult;
 use crate::domain::resources::ExternalContext;
 use crate::ports::actions::{
-    validate_stop, verify_stopped, ActionError, ExternalControl, PriorState, ProcessControl,
-    ProcessTarget,
+    validate_stop, verify_stopped, ActionError, AppControl, ExternalControl, PriorState,
+    ProcessControl, ProcessTarget,
 };
+use std::time::Duration;
 
 /// Outcome of one action: what happened, in the user's words.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +217,13 @@ fn run_adjust(
             prior: None,
         };
     }
+    if fresh.foreground {
+        return AdjustOutcome {
+            ok: false,
+            message: ActionError::Foreground.to_string(),
+            prior: None,
+        };
+    }
     let prior = match control.read_state(&fresh) {
         Ok(prior) => prior,
         Err(ActionError::Expired) => {
@@ -346,6 +355,138 @@ pub fn restore_adjustment(
     }
 }
 
+/// What a close left behind, plus the code the audit trail stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseOutcome {
+    pub result: CloseResult,
+    pub message: String,
+}
+
+impl CloseOutcome {
+    /// True only when the process actually exited.
+    pub fn ok(&self) -> bool {
+        matches!(self.result, CloseResult::Closed)
+    }
+}
+
+/// Maps a port failure to the history code the user will see.
+fn close_error(error: ActionError) -> CloseOutcome {
+    let result = match error {
+        ActionError::Expired => CloseResult::Expired,
+        ActionError::Denied => CloseResult::Denied,
+        ActionError::Reused => CloseResult::Stale,
+        ActionError::NotConfirmed
+        | ActionError::Stale
+        | ActionError::SystemProcess
+        | ActionError::Critical
+        | ActionError::Foreground => CloseResult::Refused,
+        _ => CloseResult::Failed,
+    };
+    CloseOutcome {
+        result,
+        message: error.to_string(),
+    }
+}
+
+/// Revalidates identity, criticality and focus right before closing (S2-S4).
+fn revalidate_for_close(
+    process: &dyn ProcessControl,
+    seen: &ProcessTarget,
+) -> Result<ProcessTarget, CloseOutcome> {
+    let fresh = process.target_state(seen.pid).map_err(close_error)?;
+    if fresh.start_time != seen.start_time || fresh.exe != seen.exe {
+        return Err(close_error(ActionError::Reused));
+    }
+    reject_target(&fresh).map_err(close_error)?;
+    if fresh.foreground {
+        return Err(close_error(ActionError::Foreground));
+    }
+    Ok(fresh)
+}
+
+/// Cerrar app (A2): `WM_CLOSE` on every visible window, then up to ten
+/// seconds of wait (S5). An app that only hides in the tray is reported as
+/// such, never as closed.
+pub fn close_app(
+    process: &dyn ProcessControl,
+    app: &dyn AppControl,
+    seen: &ProcessTarget,
+    confirmed: bool,
+) -> CloseOutcome {
+    if !confirmed {
+        return close_error(ActionError::NotConfirmed);
+    }
+    let fresh = match revalidate_for_close(process, seen) {
+        Ok(fresh) => fresh,
+        Err(outcome) => return outcome,
+    };
+    let asked = match app.close_windows(&fresh) {
+        Ok(asked) => asked,
+        Err(error) => return close_error(error),
+    };
+    if asked == 0 {
+        return CloseOutcome {
+            result: CloseResult::NoWindow,
+            message: String::from(
+                "esta app no tiene ventana visible. Ciérrala desde la bandeja o usa el cierre forzado aparte.",
+            ),
+        };
+    }
+    match app.wait_for_exit(&fresh, Duration::from_secs(10)) {
+        Ok(true) => CloseOutcome {
+            result: CloseResult::Closed,
+            message: String::from("app cerrada correctamente."),
+        },
+        Ok(false) => CloseOutcome {
+            result: CloseResult::MinimizedToTray,
+            message: String::from(
+                "la app se minimizó a la bandeja: salió de la ventana, no del proceso. Sigue viva.",
+            ),
+        },
+        Err(error) => close_error(error),
+    }
+}
+
+/// Forzar cierre (A3): a separate step, only with its own confirmation.
+/// No restoration: unsaved changes are lost.
+pub fn force_close_app(
+    process: &dyn ProcessControl,
+    app: &dyn AppControl,
+    seen: &ProcessTarget,
+    confirmed: bool,
+) -> CloseOutcome {
+    if !confirmed {
+        return close_error(ActionError::NotConfirmed);
+    }
+    let fresh = match revalidate_for_close(process, seen) {
+        Ok(fresh) => fresh,
+        Err(outcome) => return outcome,
+    };
+    match app.force_close(&fresh) {
+        Ok(()) => {}
+        Err(ActionError::Expired) => {
+            return CloseOutcome {
+                result: CloseResult::Closed,
+                message: String::from("el proceso ya no existía: nada que forzar."),
+            }
+        }
+        Err(error) => return close_error(error),
+    }
+    match app.wait_for_exit(&fresh, Duration::from_secs(2)) {
+        Ok(true) => CloseOutcome {
+            result: CloseResult::Closed,
+            message: String::from(
+                "app cerrada a la fuerza. Se pierden los cambios sin guardar; no hay restauración.",
+            ),
+        },
+        Ok(false) => CloseOutcome {
+            result: CloseResult::Failed,
+            message: String::from("la orden de forzar se envió, pero el proceso sigue vivo."),
+        },
+        Err(error) => close_error(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +561,8 @@ mod tests {
         exe: String,
         start_time: u64,
         critical: bool,
+        /// The target owns the foreground window.
+        foreground: bool,
         /// The fresh target_state answers a different start time.
         reused: bool,
         /// The process is gone when opened.
@@ -441,6 +584,7 @@ mod tests {
                 exe: String::from(r"C:\Program Files\chrome.exe"),
                 start_time: 134_409_475_230_000_000,
                 critical: false,
+                foreground: false,
             }
         }
 
@@ -451,6 +595,7 @@ mod tests {
                 exe: String::from(r"C:\Program Files\chrome.exe"),
                 start_time: 134_409_475_230_000_000,
                 critical: false,
+                foreground: false,
                 reused: false,
                 gone: false,
                 denied: false,
@@ -484,6 +629,7 @@ mod tests {
                     self.start_time
                 },
                 critical: self.critical,
+                foreground: self.foreground,
             })
         }
 
@@ -523,6 +669,52 @@ mod tests {
             _ecoqos: bool,
         ) -> Result<bool, ActionError> {
             Ok(!self.not_verified)
+        }
+    }
+
+    /// Fake of the close port: no desktop involved.
+    struct FakeAppControl {
+        windows: usize,
+        /// The process exits after the close or the force.
+        exits: bool,
+        force_denied: bool,
+        close_calls: std::cell::Cell<u32>,
+        force_calls: std::cell::Cell<u32>,
+    }
+
+    impl FakeAppControl {
+        fn new(windows: usize, exits: bool) -> Self {
+            FakeAppControl {
+                windows,
+                exits,
+                force_denied: false,
+                close_calls: std::cell::Cell::new(0),
+                force_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl AppControl for FakeAppControl {
+        fn close_windows(&self, _target: &ProcessTarget) -> Result<usize, ActionError> {
+            self.close_calls.set(self.close_calls.get() + 1);
+            Ok(self.windows)
+        }
+
+        fn wait_for_exit(
+            &self,
+            _target: &ProcessTarget,
+            _timeout: Duration,
+        ) -> Result<bool, ActionError> {
+            Ok(self.exits)
+        }
+
+        fn force_close(&self, _target: &ProcessTarget) -> Result<(), ActionError> {
+            self.force_calls.set(self.force_calls.get() + 1);
+            if self.force_denied {
+                Err(ActionError::Denied)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -678,5 +870,98 @@ mod tests {
 
         let without_confirmation = stop_docker(&control, &context, false);
         assert!(!without_confirmation.ok);
+    }
+
+    #[test]
+    fn close_needs_confirmation_and_does_nothing() {
+        let process = FakeProcessControl::fake();
+        let app = FakeAppControl::new(1, true);
+        let outcome = close_app(&process, &app, &FakeProcessControl::target(), false);
+        assert!(!outcome.ok());
+        assert_eq!(app.close_calls.get(), 0);
+    }
+
+    #[test]
+    fn close_without_a_visible_window_is_explained() {
+        let process = FakeProcessControl::fake();
+        let app = FakeAppControl::new(0, false);
+        let outcome = close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::NoWindow);
+        assert_eq!(app.close_calls.get(), 1);
+        assert!(!outcome.ok());
+    }
+
+    #[test]
+    fn a_tray_only_close_is_not_reported_as_closed() {
+        let process = FakeProcessControl::fake();
+        let app = FakeAppControl::new(2, false);
+        let outcome = close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::MinimizedToTray);
+        assert!(!outcome.ok());
+    }
+
+    #[test]
+    fn close_reports_success_only_when_the_process_exits() {
+        let process = FakeProcessControl::fake();
+        let app = FakeAppControl::new(1, true);
+        let outcome = close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Closed);
+        assert!(outcome.ok());
+    }
+
+    #[test]
+    fn close_refuses_the_foreground_process() {
+        let mut process = FakeProcessControl::fake();
+        process.foreground = true;
+        let app = FakeAppControl::new(1, true);
+        let outcome = close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Refused);
+        assert_eq!(app.close_calls.get(), 0);
+    }
+
+    #[test]
+    fn efficiency_refuses_the_foreground_process() {
+        let mut control = FakeProcessControl::fake();
+        control.foreground = true;
+        let seen = FakeProcessControl::target();
+        let outcome = efficiency_mode(&control, &seen, true);
+        assert!(!outcome.ok);
+        assert_eq!(control.apply_calls.get(), 0);
+    }
+
+    #[test]
+    fn force_close_is_a_separate_confirmed_step() {
+        let process = FakeProcessControl::fake();
+        let app = FakeAppControl::new(1, false);
+        let outcome = force_close_app(&process, &app, &FakeProcessControl::target(), false);
+        assert_eq!(outcome.result, CloseResult::Refused);
+        assert_eq!(app.force_calls.get(), 0);
+    }
+
+    #[test]
+    fn force_close_terminates_and_verifies() {
+        let process = FakeProcessControl::fake();
+        let app = FakeAppControl::new(1, true);
+        let outcome = force_close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Closed);
+        assert_eq!(app.force_calls.get(), 1);
+    }
+
+    #[test]
+    fn force_close_reports_a_process_that_survives() {
+        let process = FakeProcessControl::fake();
+        let app = FakeAppControl::new(1, false);
+        let outcome = force_close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Failed);
+        assert!(!outcome.ok());
+    }
+
+    #[test]
+    fn force_close_maps_a_denied_handle() {
+        let process = FakeProcessControl::fake();
+        let mut app = FakeAppControl::new(1, true);
+        app.force_denied = true;
+        let outcome = force_close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Denied);
     }
 }

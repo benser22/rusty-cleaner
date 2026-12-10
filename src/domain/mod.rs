@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod assessment;
+pub mod audit;
 pub mod cleaning;
 pub mod finding;
 pub mod report;

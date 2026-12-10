@@ -201,7 +201,7 @@ impl ProcessSortArg {
     }
 }
 
-/// Subcommands of `resources`; every one of them is read-only.
+/// Subcommands of `resources`; the read-only ones never ask for confirmation.
 #[derive(Subcommand, Debug)]
 pub enum ResourcesAction {
     /// Current recommendations (read-only, never asks for confirmation)
@@ -235,6 +235,37 @@ pub enum ResourcesAction {
         /// Confirm the action (without it, only the plan is printed)
         #[arg(long)]
         yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close an app gracefully (A2: needs --yes after seeing the plan)
+    Close {
+        /// Process id (see `resources processes`)
+        #[arg(value_name = "PID")]
+        pid: u32,
+        /// Confirm the action (without it, only the plan is printed)
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Force-close an app (A3: only after a graceful close failed, and with
+    /// its own confirmation)
+    ForceClose {
+        /// Process id (see `resources processes`)
+        #[arg(value_name = "PID")]
+        pid: u32,
+        /// Accept that unsaved changes are lost (the explicit checkbox)
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only audit trail of close operations
+    History {
+        /// Entries to show, newest first
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },

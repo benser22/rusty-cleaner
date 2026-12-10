@@ -1,5 +1,6 @@
 //! Persistence: the user whitelist, decision history and report I/O.
 
+pub mod audit;
 pub mod clean_manifest;
 pub mod decision_history;
 pub mod exclusions;

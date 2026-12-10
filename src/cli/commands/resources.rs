@@ -9,10 +9,14 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::domain::audit::{
+    AuditEntry, CloseKind, CloseResult, SCHEMA_VERSION as AUDIT_SCHEMA_VERSION,
+};
 use crate::domain::resources::{Pressure, PressureLevel, ProcessGroup, Snapshot};
 use crate::domain::session::{SessionManifest, SCHEMA_VERSION};
 use crate::engine::monitor;
 use crate::ports::system::{SystemError, SystemProbe, WindowsProbe};
+use crate::storage::audit as audit_store;
 use crate::storage::sessions as session_store;
 
 pub struct StatusOptions {
@@ -775,6 +779,190 @@ pub fn run_advise(options: &AdviseOptions) -> i32 {
     }
     let _ = std::io::stdout().flush();
     0
+}
+
+pub struct CloseOptions {
+    pub pid: u32,
+    pub yes: bool,
+    pub json: bool,
+}
+
+pub struct HistoryOptions {
+    pub limit: usize,
+    pub json: bool,
+}
+
+/// Cerrar app (A2). Without `--yes` it only prints the plan (S1); with it,
+/// the engine revalidates, sends `WM_CLOSE` and waits. Every executed attempt
+/// is appended to the audit trail, closed or not.
+pub fn run_close(options: &CloseOptions) -> i32 {
+    run_close_with(options, false)
+}
+
+/// Forzar cierre (A3): a separate command, never chained after `close`.
+pub fn run_force_close(options: &CloseOptions) -> i32 {
+    run_close_with(options, true)
+}
+
+fn run_close_with(options: &CloseOptions, force: bool) -> i32 {
+    use crate::ports::actions::{ProcessControl as _, WindowsAppControl, WindowsProcessControl};
+
+    let process = WindowsProcessControl;
+    let app = WindowsAppControl;
+    let seen = match process.target_state(options.pid) {
+        Ok(target) => target,
+        Err(error) => {
+            println!("{error}");
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    if !options.yes {
+        println!("Plan de la acción (nada cambiado; usa --yes para ejecutar):");
+        if force {
+            println!("  Fuerza el cierre de {} (PID {}).", seen.name, seen.pid);
+            println!("  Qué pierde: los cambios sin guardar de esa app NO se pueden recuperar.");
+            println!(
+                "  Cómo vuelve: no vuelve; se reabre a mano y el trabajo sin guardar se perdió."
+            );
+            println!(
+                "  Solo debe usarse si el cierre amable ya falló o la app quedó en la bandeja."
+            );
+        } else {
+            println!("  Cierra {} (PID {}).", seen.name, seen.pid);
+            println!("  Cómo: pide cerrar a cada ventana visible y espera hasta 10 s.");
+            println!("  Qué puede pasar: la app muestra su diálogo de guardar (es lo esperado).");
+            println!("  Si solo se oculta en la bandeja, se informa y no se fuerza el cierre.");
+            println!("  Cómo vuelve: se reabre a mano; no se restaura el estado del documento.");
+        }
+        println!();
+        let _ = std::io::stdout().flush();
+        return 0;
+    }
+
+    let outcome = if force {
+        crate::engine::actions::force_close_app(&process, &app, &seen, true)
+    } else {
+        crate::engine::actions::close_app(&process, &app, &seen, true)
+    };
+    let kind = if force {
+        CloseKind::ForceClose
+    } else {
+        CloseKind::CloseApp
+    };
+    let entry = AuditEntry {
+        schema_version: AUDIT_SCHEMA_VERSION,
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        kind,
+        pid: seen.pid,
+        name: seen.name.clone(),
+        exe: seen.exe.clone(),
+        start_time: seen.start_time,
+        result: outcome.result,
+        message: outcome.message.clone(),
+    };
+    let message = match audit_store::default_path() {
+        Ok(path) => match audit_store::append(&path, &entry) {
+            Ok(()) => outcome.message.clone(),
+            Err(error) => format!("{} (aviso: {error})", outcome.message),
+        },
+        Err(error) => format!("{} (aviso: {error})", outcome.message),
+    };
+
+    if options.json {
+        #[derive(serde::Serialize)]
+        struct CloseReport {
+            schema_version: u32,
+            tool: &'static str,
+            generated_at: String,
+            action: &'static str,
+            ok: bool,
+            result: CloseResult,
+            pid: u32,
+            name: String,
+            message: String,
+        }
+        let report = CloseReport {
+            schema_version: 1,
+            tool: "rusty-cleaner",
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            action: if force { "force_close" } else { "close_app" },
+            ok: outcome.ok(),
+            result: outcome.result,
+            pid: seen.pid,
+            name: seen.name.clone(),
+            message,
+        };
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        println!("{message}");
+    }
+    let _ = std::io::stdout().flush();
+    if outcome.ok() {
+        0
+    } else {
+        1
+    }
+}
+
+/// Read-only audit trail, newest first (S10).
+pub fn run_history(options: &HistoryOptions) -> i32 {
+    let path = match audit_store::default_path() {
+        Ok(path) => path,
+        Err(error) => {
+            println!("{error}");
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    let entries = audit_store::load_recent(&path, options.limit);
+    if options.json {
+        #[derive(serde::Serialize)]
+        struct HistoryReport<'a> {
+            schema_version: u32,
+            tool: &'static str,
+            generated_at: String,
+            entries: &'a [AuditEntry],
+        }
+        let report = HistoryReport {
+            schema_version: 1,
+            tool: "rusty-cleaner",
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            entries: &entries,
+        };
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else if entries.is_empty() {
+        println!("No hay acciones registradas todavía.");
+    } else {
+        for entry in &entries {
+            println!(
+                "{} · {} · {} (PID {}) → {}",
+                entry.timestamp,
+                match entry.kind {
+                    CloseKind::CloseApp => "cerrar",
+                    CloseKind::ForceClose => "forzar",
+                },
+                entry.name,
+                entry.pid,
+                close_result_label(entry.result)
+            );
+        }
+    }
+    let _ = std::io::stdout().flush();
+    0
+}
+
+fn close_result_label(result: CloseResult) -> &'static str {
+    match result {
+        CloseResult::Closed => "cerrada",
+        CloseResult::MinimizedToTray => "en la bandeja",
+        CloseResult::NoWindow => "sin ventana visible",
+        CloseResult::Refused => "no permitida",
+        CloseResult::Stale => "el estado cambió",
+        CloseResult::Denied => "acceso denegado",
+        CloseResult::Expired => "ya no existía",
+        CloseResult::Failed => "falló",
+    }
 }
 
 fn risk_label(risk: crate::domain::resources::ActionRisk) -> &'static str {

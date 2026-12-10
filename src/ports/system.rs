@@ -350,7 +350,7 @@ fn visible_window_pids() -> std::collections::HashSet<u32> {
 }
 
 #[cfg(windows)]
-fn foreground_pid() -> Option<u32> {
+pub(crate) fn foreground_pid() -> Option<u32> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let hwnd = unsafe { GetForegroundWindow() };
@@ -368,7 +368,7 @@ fn visible_window_pids() -> std::collections::HashSet<u32> {
 }
 
 #[cfg(not(windows))]
-fn foreground_pid() -> Option<u32> {
+pub(crate) fn foreground_pid() -> Option<u32> {
     None
 }
 

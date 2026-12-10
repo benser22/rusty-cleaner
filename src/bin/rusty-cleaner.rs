@@ -66,6 +66,21 @@ fn main() {
                     },
                 ));
             }
+            rusty_cleaner::cli::args::ResourcesAction::Close { pid, yes, json } => {
+                std::process::exit(commands::resources::run_close(
+                    &commands::resources::CloseOptions { pid, yes, json },
+                ));
+            }
+            rusty_cleaner::cli::args::ResourcesAction::ForceClose { pid, yes, json } => {
+                std::process::exit(commands::resources::run_force_close(
+                    &commands::resources::CloseOptions { pid, yes, json },
+                ));
+            }
+            rusty_cleaner::cli::args::ResourcesAction::History { limit, json } => {
+                std::process::exit(commands::resources::run_history(
+                    &commands::resources::HistoryOptions { limit, json },
+                ));
+            }
             rusty_cleaner::cli::args::ResourcesAction::Processes { sort, limit, json } => {
                 std::process::exit(commands::resources::run_processes(
                     &commands::resources::ProcessesOptions {
