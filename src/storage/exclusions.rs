@@ -42,6 +42,41 @@ pub fn load_from(path: &Path) -> Exclusions {
     }
 }
 
+/// Adds one entry to the exclusions: a path (contains a separator) goes
+/// to `exes`, a bare process name goes to `apps`. Dedup is case-insensitive.
+pub fn add_entry(exclusions: &mut Exclusions, entry: &str) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    if entry.contains('\\') || entry.contains('/') {
+        if !exclusions
+            .exes
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case(entry))
+        {
+            exclusions.exes.push(String::from(entry));
+        }
+    } else if !exclusions
+        .apps
+        .iter()
+        .any(|app| app.eq_ignore_ascii_case(entry))
+    {
+        exclusions.apps.push(String::from(entry));
+    }
+}
+
+/// Removes one entry, matching either list case-insensitively.
+pub fn remove_entry(exclusions: &mut Exclusions, entry: &str) {
+    let entry = entry.trim();
+    exclusions
+        .apps
+        .retain(|app| !app.eq_ignore_ascii_case(entry));
+    exclusions
+        .exes
+        .retain(|path| !path.eq_ignore_ascii_case(entry));
+}
+
 /// Saves the exclusions with the current schema.
 pub fn save_to(path: &Path, exclusions: &Exclusions) -> Result<(), crate::error::CleanerError> {
     if let Some(parent) = path.parent() {
@@ -79,5 +114,35 @@ mod tests {
     fn missing_file_means_no_exclusions() {
         let loaded = load_from(Path::new("C:/no-such-file-abc123.json"));
         assert!(loaded.apps.is_empty());
+    }
+
+    #[test]
+    fn add_entry_classifies_paths_and_names() {
+        let mut exclusions = Exclusions::default();
+        add_entry(&mut exclusions, "somejob.exe");
+        add_entry(&mut exclusions, "C:\\tools\\other.exe");
+        assert_eq!(exclusions.apps, vec!["somejob.exe"]);
+        assert_eq!(exclusions.exes, vec!["C:\\tools\\other.exe"]);
+    }
+
+    #[test]
+    fn add_entry_dedups_case_insensitively_and_skips_blank() {
+        let mut exclusions = Exclusions::default();
+        add_entry(&mut exclusions, "SomeJob.exe");
+        add_entry(&mut exclusions, "  somejob.exe  ");
+        add_entry(&mut exclusions, "   ");
+        assert_eq!(exclusions.apps, vec!["SomeJob.exe"]);
+        assert!(exclusions.exes.is_empty());
+    }
+
+    #[test]
+    fn remove_entry_matches_either_list_without_case() {
+        let mut exclusions = Exclusions::default();
+        add_entry(&mut exclusions, "somejob.exe");
+        add_entry(&mut exclusions, "C:\\tools\\other.exe");
+        remove_entry(&mut exclusions, "SOMEJOB.EXE");
+        remove_entry(&mut exclusions, "c:\\TOOLS\\other.exe");
+        assert!(exclusions.apps.is_empty());
+        assert!(exclusions.exes.is_empty());
     }
 }

@@ -50,6 +50,8 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             recommendations(app, &live, ui);
             ui.add_space(8.0);
             sessions_and_history(app, &live, ui);
+            ui.add_space(8.0);
+            exclusions_panel(app, ui);
             ui.add_space(12.0);
         });
 }
@@ -414,6 +416,80 @@ fn sessions_and_history(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) 
         ui,
         "Restaurar deshace solo estos cambios. Si un proceso ya no existe, caduca sin error; un estado cambiado por fuera no se pisa.",
     );
+}
+
+/// Panel of user exclusions: apps and executable paths the advice rules
+/// must ignore. The sampler re-reads the file every tick, so saving here
+/// is enough for the change to take effect.
+fn exclusions_panel(app: &mut App, ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("Exclusiones").strong());
+    let mut exclusions = crate::storage::exclusions::default_path()
+        .map(|path| crate::storage::exclusions::load_from(&path))
+        .unwrap_or_default();
+    let mut removed: Option<String> = None;
+    if exclusions.apps.is_empty() && exclusions.exes.is_empty() {
+        widgets::hint(
+            ui,
+            "Sin exclusiones: todas las apps generan recomendaciones.",
+        );
+    } else {
+        for app_name in &exclusions.apps {
+            ui.horizontal(|ui| {
+                ui.label(format!("• {} (nombre)", app_name));
+                if widgets::button98(ui, "Quitar", egui::vec2(80.0, 20.0), true) {
+                    removed = Some(app_name.clone());
+                }
+            });
+        }
+        for exe in &exclusions.exes {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(format!("• {} (ruta)", exe)).truncate());
+                if widgets::button98(ui, "Quitar", egui::vec2(80.0, 20.0), true) {
+                    removed = Some(exe.clone());
+                }
+            });
+        }
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let text = app.resources_exclusion_input.trim().to_string();
+        ui.label("Añadir:");
+        if widgets::button98(ui, "Añadir", egui::vec2(80.0, 24.0), !text.is_empty()) {
+            crate::storage::exclusions::add_entry(&mut exclusions, &text);
+            app.resources_exclusion_input.clear();
+            save_exclusions(&exclusions);
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut app.resources_exclusion_input)
+                .desired_width(300.0)
+                .hint_text("app.exe o C:\\ruta\\app.exe"),
+        );
+    });
+    if let Some(entry) = removed {
+        crate::storage::exclusions::remove_entry(&mut exclusions, &entry);
+        save_exclusions(&exclusions);
+    }
+    widgets::hint(
+        ui,
+        "Las exclusiones no generan recomendaciones; nunca bloquean acciones del sistema.",
+    );
+}
+
+fn save_exclusions(exclusions: &crate::engine::advice::Exclusions) {
+    if let Ok(path) = crate::storage::exclusions::default_path() {
+        if let Err(error) = crate::storage::exclusions::save_to(&path, exclusions) {
+            eprintln!("aviso: no se pudo guardar exclusions.json: {error}");
+        }
+    }
+}
+
+/// Exclusion entry for a group: the exe path when any member exposes it,
+/// otherwise the bare process name.
+fn exclusion_entry_for(members: &[&crate::domain::resources::ProcessFacts]) -> Option<String> {
+    members
+        .iter()
+        .find_map(|member| member.exe.as_ref().map(|path| path.display().to_string()))
+        .or_else(|| members.first().map(|member| member.name.clone()))
 }
 
 /// Lines of the restore confirmation: one per stored change.
@@ -909,6 +985,20 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
                     });
             });
             ui.add_space(6.0);
+            let entry = exclusion_entry_for(&members);
+            ui.horizontal(|ui| {
+                if let Some(entry) = &entry {
+                    if widgets::button98(ui, "Excluir esta app", egui::vec2(130.0, 22.0), true) {
+                        let mut exclusions = crate::storage::exclusions::default_path()
+                            .map(|path| crate::storage::exclusions::load_from(&path))
+                            .unwrap_or_default();
+                        crate::storage::exclusions::add_entry(&mut exclusions, entry);
+                        save_exclusions(&exclusions);
+                    }
+                    ui.label(format!("Se dejará de recomendar: {entry}"));
+                }
+            });
+            ui.add_space(6.0);
             ui.label(
                 "Sin acciones desde aquí todavía: las sugerencias siguen en la lista superior.",
             );
@@ -930,6 +1020,23 @@ mod tests {
     use super::*;
     use crate::domain::audit::{CloseKind, CloseResult};
     use crate::gui::state::resources::SessionChangeSummary;
+
+    #[test]
+    fn exclusion_entry_prefers_the_path_and_falls_back_to_the_name() {
+        let with_exe = process(1, 100, true, false, false);
+        let bare = crate::domain::resources::ProcessFacts {
+            exe: None,
+            ..process(2, 100, false, false, false)
+        };
+        assert_eq!(
+            exclusion_entry_for(&[&with_exe]),
+            Some(String::from(r"C:\Apps\slack.exe"))
+        );
+        assert_eq!(
+            exclusion_entry_for(&[&bare]),
+            Some(String::from("slack.exe"))
+        );
+    }
 
     #[test]
     fn numbers_use_the_spanish_decimal_comma() {

@@ -311,6 +311,8 @@ pub struct App {
     pub resources_restore_confirm: Option<String>,
     /// App close awaiting confirmation in the Rendimiento tab.
     pub resources_close_confirm: Option<ClosePrompt>,
+    /// Text being typed for a new exclusion in the Rendimiento tab.
+    pub resources_exclusion_input: String,
     /// One-shot guard: the sampler thread starts on the first visit.
     pub resources_sampler_started: bool,
 }
@@ -411,6 +413,7 @@ impl App {
             resources_group_detail: None,
             resources_restore_confirm: None,
             resources_close_confirm: None,
+            resources_exclusion_input: String::new(),
         }
     }
 
