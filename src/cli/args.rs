@@ -209,6 +209,18 @@ pub enum SessionAction {
         #[arg(long)]
         json: bool,
     },
+    /// Restore a pending session, newest first when no id is given
+    /// (A1/A2 changes: needs --yes after seeing the plan)
+    Restore {
+        /// Session id from `resources session list`
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+        /// Confirm the action (without it, only the plan is printed)
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Subcommands of `resources`; the read-only ones never ask for confirmation.

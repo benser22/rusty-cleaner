@@ -701,6 +701,84 @@ fn list_power_plans(
 
 /// Restores the newest session that recorded a power-plan change. Restoring
 /// a mixed manifest also restores its process adjustments, in reverse.
+/// Prints what restoring a manifest would do (S1: plan before `--yes`).
+fn print_restore_plan(manifest: &SessionManifest, footer: &str) {
+    println!("Plan de restauración (nada cambiado; usa --yes para ejecutar):");
+    for change in manifest.changes.iter().rev() {
+        match change.process() {
+            Some(adjust) => println!(
+                "  {} (PID {}): devuelve prioridad {} y throttling {}/{}.",
+                adjust.name,
+                adjust.pid,
+                adjust.previous_priority,
+                adjust.previous_throttling.control,
+                adjust.previous_throttling.state
+            ),
+            None => {
+                if let crate::domain::session::SessionChange::PowerPlan(adjust) = change {
+                    println!(
+                        "  Plan de energía: devuelve el GUID {} (ahora {}).",
+                        adjust.previous, adjust.applied
+                    );
+                }
+            }
+        }
+    }
+    println!("  {footer}");
+    println!();
+}
+
+/// Restores one manifest: preview without `--yes`, otherwise the engine
+/// replays it in reverse and the manifest leaves disk only when nothing
+/// needs a retry.
+fn run_manifest_restore(
+    manifest: &SessionManifest,
+    path: &std::path::Path,
+    yes: bool,
+    json: bool,
+    footer: &str,
+    process: &dyn crate::ports::actions::ProcessControl,
+    power: &dyn crate::ports::actions::PowerPlanControl,
+) -> i32 {
+    if !yes {
+        print_restore_plan(manifest, footer);
+        let _ = std::io::stdout().flush();
+        return 0;
+    }
+    let report = crate::engine::session::restore(process, power, manifest);
+    if !json {
+        println!("{}", report.message());
+        for change in &report.changes {
+            match change.pid {
+                Some(pid) => println!(
+                    "  {} (PID {}): {}",
+                    change.name,
+                    pid,
+                    change_label(&change.status)
+                ),
+                None => println!("  {}: {}", change.name, change_label(&change.status)),
+            }
+        }
+    }
+    let removed = if report.needs_retry() {
+        Ok(())
+    } else {
+        session_store::remove(path)
+    };
+    if let Err(error) = &removed {
+        println!("aviso: no se pudo borrar {}: {error}", path.display());
+    }
+    if json {
+        print_restore_json(&restore_report_json(manifest, &report));
+    }
+    let _ = std::io::stdout().flush();
+    if report.needs_retry() || removed.is_err() {
+        1
+    } else {
+        0
+    }
+}
+
 fn restore_power_plan(
     control: &crate::ports::actions::WindowsPowerPlanControl,
     options: &PowerPlanOptions,
@@ -731,66 +809,16 @@ fn restore_power_plan(
         let _ = std::io::stdout().flush();
         return 0;
     };
-    if !options.yes {
-        println!("Plan de restauración (nada cambiado; usa --yes para ejecutar):");
-        for change in manifest.changes.iter().rev() {
-            match change.process() {
-                Some(adjust) => println!(
-                    "  {} (PID {}): devuelve prioridad {} y throttling {}/{}.",
-                    adjust.name,
-                    adjust.pid,
-                    adjust.previous_priority,
-                    adjust.previous_throttling.control,
-                    adjust.previous_throttling.state
-                ),
-                None => {
-                    if let crate::domain::session::SessionChange::PowerPlan(adjust) = change {
-                        println!(
-                            "  Plan de energía: devuelve el GUID {} (ahora {}).",
-                            adjust.previous, adjust.applied
-                        );
-                    }
-                }
-            }
-        }
-        println!("  Si el plan cambió por fuera de la app, no se pisa.");
-        println!();
-        let _ = std::io::stdout().flush();
-        return 0;
-    }
     let process = crate::ports::actions::WindowsProcessControl;
-    let report = crate::engine::session::restore(&process, control, &manifest);
-    if !options.json {
-        println!("{}", report.message());
-        for change in &report.changes {
-            match change.pid {
-                Some(pid) => println!(
-                    "  {} (PID {}): {}",
-                    change.name,
-                    pid,
-                    change_label(&change.status)
-                ),
-                None => println!("  {}: {}", change.name, change_label(&change.status)),
-            }
-        }
-    }
-    let removed = if report.needs_retry() {
-        Ok(())
-    } else {
-        session_store::remove(&path)
-    };
-    if let Err(error) = &removed {
-        println!("aviso: no se pudo borrar {}: {error}", path.display());
-    }
-    if options.json {
-        print_restore_json(&restore_report_json(&manifest, &report));
-    }
-    let _ = std::io::stdout().flush();
-    if report.needs_retry() || removed.is_err() {
-        1
-    } else {
-        0
-    }
+    run_manifest_restore(
+        &manifest,
+        &path,
+        options.yes,
+        options.json,
+        "Si el plan cambió por fuera de la app, no se pisa.",
+        &process,
+        control,
+    )
 }
 
 /// Restores the newest session manifest that holds an adjustment for the
@@ -826,59 +854,16 @@ fn restore_efficiency(
         let _ = std::io::stdout().flush();
         return 0;
     };
-    if !options.yes {
-        println!("Plan de restauración (nada cambiado; usa --yes para ejecutar):");
-        for change in manifest.changes.iter().rev() {
-            match change.process() {
-                Some(adjust) => println!(
-                    "  {} (PID {}): devuelve prioridad {} y throttling {}/{}.",
-                    adjust.name,
-                    adjust.pid,
-                    adjust.previous_priority,
-                    adjust.previous_throttling.control,
-                    adjust.previous_throttling.state
-                ),
-                None => println!("  Plan de energía: devuelve el GUID previo."),
-            }
-        }
-        println!("  Si un proceso ya no existe, caduca sin error y sin tocarse.");
-        println!();
-        let _ = std::io::stdout().flush();
-        return 0;
-    }
     let power = crate::ports::actions::WindowsPowerPlanControl;
-    let report = crate::engine::session::restore(control, &power, &manifest);
-    if !options.json {
-        println!("{}", report.message());
-        for change in &report.changes {
-            match change.pid {
-                Some(pid) => println!(
-                    "  {} (PID {}): {}",
-                    change.name,
-                    pid,
-                    change_label(&change.status)
-                ),
-                None => println!("  {}: {}", change.name, change_label(&change.status)),
-            }
-        }
-    }
-    let removed = if report.needs_retry() {
-        Ok(())
-    } else {
-        session_store::remove(&path)
-    };
-    if let Err(error) = &removed {
-        println!("aviso: no se pudo borrar {}: {error}", path.display());
-    }
-    if options.json {
-        print_restore_json(&restore_report_json(&manifest, &report));
-    }
-    let _ = std::io::stdout().flush();
-    if report.needs_retry() || removed.is_err() {
-        1
-    } else {
-        0
-    }
+    run_manifest_restore(
+        &manifest,
+        &path,
+        options.yes,
+        options.json,
+        "Si un proceso ya no existe, caduca sin error y sin tocarse.",
+        control,
+        &power,
+    )
 }
 
 fn change_label(status: &crate::engine::session::ChangeStatus) -> String {
@@ -1105,6 +1090,54 @@ pub fn run_session_list(options: &SessionListOptions) -> i32 {
     }
     let _ = std::io::stdout().flush();
     0
+}
+
+pub struct SessionRestoreOptions {
+    pub id: Option<String>,
+    pub yes: bool,
+    pub json: bool,
+}
+
+/// `resources session restore [ID]`: restores one pending session (the
+/// newest when no id is given) through the same engine path as the
+/// per-action restores. Without `--yes` it only prints the plan (S1).
+pub fn run_session_restore(options: &SessionRestoreOptions) -> i32 {
+    let dir = match session_store::default_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            println!("{error}");
+            let _ = std::io::stdout().flush();
+            return 1;
+        }
+    };
+    let found = match &options.id {
+        Some(id) => session_store::find_by_id(&dir, id),
+        None => session_store::load_all(&dir).into_iter().last(),
+    };
+    let Some((path, manifest)) = found else {
+        let message = match &options.id {
+            Some(id) => format!("No hay una sesión pendiente con id {id}."),
+            None => String::from("Sin sesiones pendientes."),
+        };
+        if options.json {
+            print_restore_json(&manifestless_report(&message));
+        } else {
+            println!("{message}");
+        }
+        let _ = std::io::stdout().flush();
+        return 0;
+    };
+    let process = crate::ports::actions::WindowsProcessControl;
+    let power = crate::ports::actions::WindowsPowerPlanControl;
+    run_manifest_restore(
+        &manifest,
+        &path,
+        options.yes,
+        options.json,
+        "Si un proceso ya no existe, caduca sin error; si el plan cambió por fuera, no se pisa.",
+        &process,
+        &power,
+    )
 }
 
 pub struct AdviseOptions {

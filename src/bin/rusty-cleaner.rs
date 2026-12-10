@@ -98,14 +98,18 @@ fn main() {
                     &commands::resources::HistoryOptions { limit, json },
                 ));
             }
-            rusty_cleaner::cli::args::ResourcesAction::Session { action } => {
-                let json = match action {
-                    rusty_cleaner::cli::args::SessionAction::List { json } => json,
-                };
-                std::process::exit(commands::resources::run_session_list(
-                    &commands::resources::SessionListOptions { json },
-                ));
-            }
+            rusty_cleaner::cli::args::ResourcesAction::Session { action } => match action {
+                rusty_cleaner::cli::args::SessionAction::List { json } => {
+                    std::process::exit(commands::resources::run_session_list(
+                        &commands::resources::SessionListOptions { json },
+                    ));
+                }
+                rusty_cleaner::cli::args::SessionAction::Restore { id, yes, json } => {
+                    std::process::exit(commands::resources::run_session_restore(
+                        &commands::resources::SessionRestoreOptions { id, yes, json },
+                    ));
+                }
+            },
             rusty_cleaner::cli::args::ResourcesAction::Processes { sort, limit, json } => {
                 std::process::exit(commands::resources::run_processes(
                     &commands::resources::ProcessesOptions {

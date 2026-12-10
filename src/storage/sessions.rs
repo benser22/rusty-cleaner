@@ -148,6 +148,14 @@ pub fn pending(dir: &Path) -> Vec<SessionManifest> {
         .collect()
 }
 
+/// One pending manifest by session id, with its path. Corrupt files are
+/// skipped with a warning and left untouched, like everywhere else.
+pub fn find_by_id(dir: &Path, id: &str) -> Option<(PathBuf, SessionManifest)> {
+    load_all(dir)
+        .into_iter()
+        .find(|(_path, manifest)| manifest.session_id == id)
+}
+
 /// Removes a manifest once every change was restored or expired. A failed
 /// restoration keeps it for the next attempt.
 pub fn remove(path: &Path) -> Result<(), SessionError> {
@@ -294,6 +302,18 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].session_id, "20261209-101403-aaaa");
         assert!(tmp.path().join("20261209-101500-bbbb.json").exists());
+    }
+
+    #[test]
+    fn find_by_id_returns_the_matching_pending_manifest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        save(tmp.path(), &manifest("20261209-101403-aaaa", 10)).unwrap();
+        fs::write(tmp.path().join("20261209-101500-bbbb.json"), "{ roto").unwrap();
+
+        let found = find_by_id(tmp.path(), "20261209-101403-aaaa").unwrap();
+        assert_eq!(found.1.session_id, "20261209-101403-aaaa");
+        assert!(found.0.ends_with("20261209-101403-aaaa.json"));
+        assert!(find_by_id(tmp.path(), "no-existe").is_none());
     }
 
     #[test]
