@@ -669,6 +669,21 @@ fn close_target(live: &ResourcesLive, name: &str) -> Option<(u32, String)> {
         .map(|process| (process.pid, process.name.clone()))
 }
 
+/// Member of a group to ask for a graceful close: a visible window first,
+/// then memory; foreground, critical and denied members are skipped.
+fn close_candidate(members: &[&crate::domain::resources::ProcessFacts]) -> Option<(u32, String)> {
+    members
+        .iter()
+        .filter(|member| !member.is_foreground && !member.critical && !member.access_denied)
+        .max_by_key(|member| {
+            (
+                member.has_window,
+                member.private_bytes.unwrap_or(member.working_set),
+            )
+        })
+        .map(|member| (member.pid, member.name.clone()))
+}
+
 /// Confirmation modal for closing one app (plan section 7.7): four fixed
 /// rows plus the evidence. Nothing is forced from here.
 pub fn close_dialog(app: &mut App, ctx: &egui::Context) {
@@ -910,8 +925,9 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
     egui::Window::new(format!("Detalle de {name}"))
         .open(&mut open)
         .collapsible(false)
+        .resizable(false)
         .title_bar(false)
-        .min_width(560.0)
+        .default_width(520.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .frame(
             egui::Frame::default()
@@ -953,8 +969,8 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         let columns = [
                             (60.0, "PID"),
-                            (160.0, "Nombre"),
-                            (90.0, "Memoria"),
+                            (170.0, "Nombre"),
+                            (100.0, "Memoria"),
                             (80.0, "CPU"),
                             (90.0, "Ventana"),
                         ];
@@ -981,13 +997,13 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
                                 widgets::table_cell(ui, 60.0, 18.0, |ui| {
                                     ui.label(member.pid.to_string());
                                 });
-                                widgets::table_cell(ui, 160.0, 18.0, |ui| {
+                                widgets::table_cell(ui, 170.0, 18.0, |ui| {
                                     ui.add(
                                         egui::Label::new(member.name.as_str())
                                             .wrap_mode(egui::TextWrapMode::Truncate),
                                     );
                                 });
-                                widgets::table_cell(ui, 90.0, 18.0, |ui| {
+                                widgets::table_cell(ui, 100.0, 18.0, |ui| {
                                     ui.label(es_human(member.working_set));
                                 });
                                 widgets::table_cell(ui, 80.0, 18.0, |ui| {
@@ -1015,9 +1031,23 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
                 }
             });
             ui.add_space(6.0);
-            ui.label(
-                "Sin acciones desde aquí todavía: las sugerencias siguen en la lista superior.",
-            );
+            let close = close_candidate(&members);
+            ui.horizontal(|ui| {
+                if let Some((pid, close_name)) = &close {
+                    if widgets::button98(ui, "Cerrar app…", egui::vec2(110.0, 22.0), !app.busy) {
+                        app.resources_close_confirm = Some(ClosePrompt {
+                            name: close_name.clone(),
+                            pid: *pid,
+                        });
+                        app.resources_group_detail = None;
+                    }
+                    ui.label("Pedirá cerrar a las ventanas visibles del grupo; nada se fuerza.");
+                } else {
+                    ui.label(
+                        "Sin objetivo de cierre: el proceso está protegido o cambió de estado.",
+                    );
+                }
+            });
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button98(ui, "Cerrar", egui::vec2(110.0, 24.0), true) {
@@ -1220,6 +1250,18 @@ mod tests {
             critical,
             access_denied: false,
         }
+    }
+
+    #[test]
+    fn close_candidate_prefers_a_window_and_skips_protected_members() {
+        let members = [
+            process(1, 900, false, false, false),
+            process(2, 700, true, true, false),
+            process(3, 500, true, false, false),
+            process(4, 1200, false, false, true),
+        ];
+        let refs: Vec<&crate::domain::resources::ProcessFacts> = members.iter().collect();
+        assert_eq!(close_candidate(&refs), Some((3, String::from("slack.exe"))));
     }
 
     #[test]
