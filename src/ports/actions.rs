@@ -677,9 +677,35 @@ pub fn verify_stopped(control: &dyn ExternalControl, wsl: bool) -> Result<bool, 
     })
 }
 
+/// Reopens an app closed earlier: launches the exe recorded in the audit
+/// trail. The child outlives this process; nothing else is restored.
+pub fn spawn_detached(exe: &str) -> Result<(), String> {
+    let exe = exe.trim();
+    if exe.is_empty() {
+        return Err(String::from(
+            "el historial no guardó la ruta del ejecutable",
+        ));
+    }
+    std::process::Command::new(exe)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("no se pudo lanzar {exe}: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_refuses_a_blank_path() {
+        assert!(spawn_detached("  ").is_err());
+    }
+
+    #[test]
+    fn spawn_reports_a_missing_executable() {
+        let error = spawn_detached("C:/no-such-app-abc123.exe").unwrap_err();
+        assert!(error.contains("no se pudo lanzar"));
+    }
 
     struct FakeControl {
         context: ExternalContext,

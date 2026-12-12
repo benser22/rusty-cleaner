@@ -565,6 +565,16 @@ impl App {
         self.receiver = Some(rx);
     }
 
+    /// Reopens an app closed earlier, using the exe recorded in the
+    /// audit trail. Launching is immediate; the outcome goes to the
+    /// status bar (nothing else is restored).
+    pub fn reopen_app(&mut self, name: &str, exe: &str) {
+        match crate::ports::actions::spawn_detached(exe) {
+            Ok(()) => self.status = format!("Reabriendo {name}…"),
+            Err(error) => self.status = format!("{name}: {error}"),
+        }
+    }
+
     pub fn load_whitelist(&self) -> Vec<String> {
         match whitelist::default_path() {
             Ok(path) => whitelist::load_from(&path),

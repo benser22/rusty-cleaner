@@ -400,13 +400,20 @@ fn sessions_and_history(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) 
     if !live.audit.is_empty() {
         ui.label("Últimos cierres:");
         for entry in &live.audit {
-            ui.label(format!(
-                "• {} (PID {}): {} — {}",
-                entry.name,
-                entry.pid,
-                close_kind_label(entry.kind),
-                close_result_label(entry.result)
-            ));
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "• {} (PID {}): {} — {}",
+                    entry.name,
+                    entry.pid,
+                    close_kind_label(entry.kind),
+                    close_result_label(entry.result)
+                ));
+                if reopenable(entry)
+                    && widgets::button98(ui, "Reabrir…", egui::vec2(90.0, 20.0), !app.busy)
+                {
+                    app.reopen_app(&entry.name, &entry.exe);
+                }
+            });
             if !entry.message.trim().is_empty() {
                 ui.label(format!("    {}", entry.message));
             }
@@ -453,7 +460,6 @@ fn exclusions_panel(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let text = app.resources_exclusion_input.trim().to_string();
-        ui.label("Añadir:");
         if widgets::button98(ui, "Añadir", egui::vec2(80.0, 24.0), !text.is_empty()) {
             crate::storage::exclusions::add_entry(&mut exclusions, &text);
             app.resources_exclusion_input.clear();
@@ -628,6 +634,16 @@ fn close_result_label(result: crate::domain::audit::CloseResult) -> &'static str
         Expired => "ya no existía",
         Failed => "sigue en ejecución",
     }
+}
+
+/// An app can be reopened when the close left nothing running and the
+/// audit trail kept the executable path.
+fn reopenable(entry: &crate::domain::audit::AuditEntry) -> bool {
+    matches!(
+        entry.result,
+        crate::domain::audit::CloseResult::Closed
+            | crate::domain::audit::CloseResult::MinimizedToTray
+    ) && !entry.exe.trim().is_empty()
 }
 
 /// PID to offer for a graceful close: the process with a window and the
@@ -1036,6 +1052,27 @@ mod tests {
             exclusion_entry_for(&[&bare]),
             Some(String::from("slack.exe"))
         );
+    }
+
+    #[test]
+    fn reopenable_needs_a_real_outcome_and_a_path() {
+        let entry = |result, exe: &str| crate::domain::audit::AuditEntry {
+            schema_version: 1,
+            timestamp: String::new(),
+            kind: CloseKind::CloseApp,
+            pid: 1,
+            name: String::from("slack.exe"),
+            exe: String::from(exe),
+            start_time: 1,
+            result,
+            message: String::new(),
+        };
+        use crate::domain::audit::CloseResult::*;
+        assert!(reopenable(&entry(Closed, r"C:\Apps\slack.exe")));
+        assert!(reopenable(&entry(MinimizedToTray, r"C:\Apps\slack.exe")));
+        assert!(!reopenable(&entry(Closed, "   ")));
+        assert!(!reopenable(&entry(Denied, r"C:\Apps\slack.exe")));
+        assert!(!reopenable(&entry(Failed, r"C:\Apps\slack.exe")));
     }
 
     #[test]
