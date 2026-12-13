@@ -317,7 +317,9 @@ fn wsl_rule(
         return;
     };
     let empty_containers = containers.as_ref().is_some_and(Vec::is_empty);
-    if !distros.is_empty() && empty_containers {
+    // With Docker Desktop up, the WSL VM is Docker's to hold: stopping WSL
+    // would be undone immediately, so it is not offered.
+    if !distros.is_empty() && empty_containers && external.docker_up != Some(true) {
         out.push(Insight {
             code: InsightCode::WslIdle,
             confidence: Confidence::High,
@@ -1036,6 +1038,20 @@ mod tests {
                 .iter()
                 .any(|i| i.code == InsightCode::WslIdle)
         );
+
+        // Docker Desktop up: it owns the WSL VM and would restart it.
+        external.docker_running_containers = Some(Vec::new());
+        external.docker_up = Some(true);
+        assert!(!evaluate(
+            &idle,
+            None,
+            &Exclusions::default(),
+            &external,
+            &history,
+            now()
+        )
+        .iter()
+        .any(|i| i.code == InsightCode::WslIdle));
     }
 
     #[test]

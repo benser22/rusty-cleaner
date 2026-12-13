@@ -160,6 +160,13 @@ fn run_stop(
     if containers_busy {
         return Err(ActionError::Stale);
     }
+    // Docker Desktop owns the WSL VM and starts it again right away; saying
+    // so is clearer than reporting a stop that never sticks.
+    if wsl && seen.docker_up == Some(true) {
+        return Err(ActionError::Failed(String::from(
+            "Docker Desktop está en marcha y volverá a iniciar WSL: detén Docker primero.",
+        )));
+    }
     if wsl {
         control.stop_wsl()?;
     } else {
@@ -970,6 +977,26 @@ mod tests {
         let control = FakeControl::new(running_distro());
         let outcome = stop_wsl(&control, &running_distro(), false);
         assert!(!outcome.ok);
+        assert_eq!(control.stop_calls.get(), 0);
+    }
+
+    #[test]
+    fn stop_wsl_is_refused_while_docker_desktop_is_up() {
+        let seen = ExternalContext {
+            wsl_running_distros: Some(vec![String::from("Ubuntu")]),
+            docker_running_containers: Some(Vec::new()),
+            docker_up: Some(true),
+
+            startup_apps: Vec::new(),
+
+            pending_changes: 0,
+
+            pending_since: None,
+        };
+        let control = FakeControl::new(seen.clone());
+        let outcome = stop_wsl(&control, &seen, true);
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("Docker Desktop"));
         assert_eq!(control.stop_calls.get(), 0);
     }
 
