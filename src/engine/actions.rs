@@ -195,9 +195,17 @@ pub const NEVER_TOUCH: &[&str] = &[
 ];
 
 /// Refuses a target the actions may never touch: the never list (S2),
-/// critical processes (S2), and the own process. The caller adds the
-/// foreground check (S3) because the engine cannot observe the desktop.
+/// critical processes (S2), executables under `%WINDIR%` (S2) and the own
+/// process. The caller adds the foreground check (S3) because the engine
+/// cannot observe the desktop.
 pub fn reject_target(target: &ProcessTarget) -> Result<(), ActionError> {
+    let windows_dir = std::env::var("WINDIR").ok();
+    reject_target_in(target, windows_dir.as_deref())
+}
+
+/// Testable form of `reject_target`: the Windows directory is injected so
+/// the policy does not depend on the machine running the tests.
+fn reject_target_in(target: &ProcessTarget, windows_dir: Option<&str>) -> Result<(), ActionError> {
     let stem = target
         .name
         .strip_suffix(".exe")
@@ -207,6 +215,17 @@ pub fn reject_target(target: &ProcessTarget) -> Result<(), ActionError> {
         return Err(ActionError::Critical);
     }
     if NEVER_TOUCH.contains(&stem.as_str()) {
+        return Err(ActionError::SystemProcess);
+    }
+    if target.session_id == 0 {
+        return Err(ActionError::SystemProcess);
+    }
+    if windows_dir.is_some_and(|root| {
+        crate::engine::safety::path_under(
+            std::path::Path::new(&target.exe),
+            std::path::Path::new(root),
+        )
+    }) {
         return Err(ActionError::SystemProcess);
     }
     Ok(())
@@ -676,6 +695,7 @@ mod tests {
                 start_time: 134_409_475_230_000_000,
                 critical: false,
                 foreground: false,
+                session_id: 1,
             }
         }
 
@@ -721,6 +741,7 @@ mod tests {
                 },
                 critical: self.critical,
                 foreground: self.foreground,
+                session_id: 1,
             })
         }
 
@@ -823,6 +844,39 @@ mod tests {
 
         target.critical = true;
         assert!(reject_target(&target).is_err());
+    }
+
+    #[test]
+    fn session_zero_processes_are_refused() {
+        let mut target = FakeProcessControl::target();
+        target.session_id = 0;
+        assert!(matches!(
+            reject_target(&target),
+            Err(ActionError::SystemProcess)
+        ));
+        target.session_id = 1;
+        assert!(reject_target(&target).is_ok());
+    }
+
+    #[test]
+    fn windows_binaries_are_refused_even_without_a_system_name() {
+        let mut target = FakeProcessControl::target();
+        target.name = String::from("cmd.exe");
+        target.exe = String::from(r"C:\Windows\System32\cmd.exe");
+        assert!(matches!(
+            reject_target_in(&target, Some(r"C:\Windows")),
+            Err(ActionError::SystemProcess)
+        ));
+        // Case and separators do not let a Windows binary slip through.
+        assert!(matches!(
+            reject_target_in(&target, Some(r"c:/WINDOWS")),
+            Err(ActionError::SystemProcess)
+        ));
+
+        target.exe = String::from(r"C:\Program Files\cmd.exe");
+        assert!(reject_target_in(&target, Some(r"C:\Windows")).is_ok());
+        // Without a Windows directory the policy cannot check (non-Windows test host).
+        assert!(reject_target_in(&target, None).is_ok());
     }
 
     #[test]
@@ -1020,6 +1074,48 @@ mod tests {
         let outcome = close_app(&process, &app, &FakeProcessControl::target(), true);
         assert_eq!(outcome.result, CloseResult::Refused);
         assert_eq!(app.close_calls.get(), 0);
+    }
+
+    #[test]
+    fn close_refuses_a_reused_pid_critical_target_and_system_name() {
+        let mut reused = FakeProcessControl::fake();
+        reused.reused = true;
+        let app = FakeAppControl::new(1, true);
+        let outcome = close_app(&reused, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Stale);
+        assert_eq!(app.close_calls.get(), 0);
+
+        let mut critical = FakeProcessControl::fake();
+        critical.critical = true;
+        let outcome = close_app(&critical, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Refused);
+        assert_eq!(app.close_calls.get(), 0);
+
+        let mut system = FakeProcessControl::fake();
+        system.name = String::from("lsass.exe");
+        let outcome = close_app(&system, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Refused);
+        assert_eq!(app.close_calls.get(), 0);
+    }
+
+    #[test]
+    fn close_maps_an_unreadable_target_to_denied() {
+        let mut process = FakeProcessControl::fake();
+        process.denied = true;
+        let app = FakeAppControl::new(1, true);
+        let outcome = close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Denied);
+        assert_eq!(app.close_calls.get(), 0);
+    }
+
+    #[test]
+    fn force_close_refuses_the_foreground_process() {
+        let mut process = FakeProcessControl::fake();
+        process.foreground = true;
+        let app = FakeAppControl::new(1, true);
+        let outcome = force_close_app(&process, &app, &FakeProcessControl::target(), true);
+        assert_eq!(outcome.result, CloseResult::Refused);
+        assert_eq!(app.force_calls.get(), 0);
     }
 
     #[test]

@@ -379,6 +379,7 @@ mod tests {
                 start_time: slot.start_time,
                 critical: false,
                 foreground: false,
+                session_id: 1,
             })
         }
 
@@ -527,6 +528,25 @@ mod tests {
         assert_eq!(report.restored(), 2);
         assert_eq!(report.failed(), 0);
         assert_eq!(*control.restored.borrow(), vec![20, 10]);
+    }
+
+    #[test]
+    fn twenty_sessions_restore_completely() {
+        let states: Vec<(u32, PriorState)> = (0..20).map(|i| (100 + i, applied())).collect();
+        let control = FakeControl::new(&states);
+        for (round, pid) in (100..120).enumerate() {
+            let mut session = manifest(vec![SessionChange::EfficiencyMode(adjust(
+                pid,
+                32,
+                BELOW_NORMAL_PRIORITY_CLASS,
+            ))]);
+            session.session_id = format!("20261209-1014{round:02}-aaaa");
+            let report = restore_default(&control, &session);
+            assert_eq!(report.restored(), 1, "session {round}");
+            assert_eq!(report.failed(), 0, "session {round}");
+            assert!(!report.needs_retry(), "session {round}");
+        }
+        assert_eq!(control.restored.borrow().len(), 20);
     }
 
     #[test]
@@ -730,6 +750,7 @@ mod tests {
             start_time: 1_010,
             critical: false,
             foreground: false,
+            session_id: 1,
         };
         let prior = PriorState {
             priority_class: 32,

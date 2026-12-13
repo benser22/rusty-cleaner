@@ -5,6 +5,7 @@
 
 use crate::domain::resources::ExternalContext;
 use std::os::windows::process::CommandExt;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
 /// Action failures the UI can explain in one sentence.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +55,9 @@ pub struct ProcessTarget {
     pub critical: bool,
     /// True when the process owns the foreground window (S3).
     pub foreground: bool,
+    /// Windows session of the process (0 = services). Actions never touch
+    /// session 0 (S2).
+    pub session_id: u32,
 }
 
 /// Previous state of one process, read before writing (S7: read first).
@@ -485,6 +489,8 @@ impl ProcessControl for WindowsProcessControl {
         if pid <= 4 {
             return Err(ActionError::SystemProcess);
         }
+        let mut session_id = 0u32;
+        unsafe { ProcessIdToSessionId(pid, &mut session_id) }.map_err(|_| ActionError::Denied)?;
         let handle = process_api::OwnedHandle::open(pid, process_api::query_access())?;
         let (exe, start_time, critical) = process_api::identity(handle.raw())?;
         let name = std::path::Path::new(&exe)
@@ -498,6 +504,7 @@ impl ProcessControl for WindowsProcessControl {
             start_time,
             critical,
             foreground: crate::ports::system::foreground_pid() == Some(pid),
+            session_id,
         })
     }
 
@@ -774,6 +781,17 @@ mod tests {
         assert!(target.exe.to_ascii_lowercase().ends_with(".exe"));
         assert!(target.start_time > 0);
         assert!(!target.critical);
+        assert!(target.session_id > 0);
+    }
+
+    #[test]
+    fn pid_four_is_refused_without_opening_it() {
+        use crate::ports::actions::ProcessControl as _;
+        let control = WindowsProcessControl;
+        assert!(matches!(
+            control.target_state(4),
+            Err(ActionError::SystemProcess)
+        ));
     }
 
     #[test]
