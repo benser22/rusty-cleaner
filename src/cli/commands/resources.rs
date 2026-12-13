@@ -340,6 +340,9 @@ pub struct EfficiencyOptions {
 /// is printed (S1); with it, the engine revalidates (S4), reads the
 /// previous state (S7), applies and verifies (plan section 6.4).
 pub fn run_efficiency(options: &EfficiencyOptions) -> i32 {
+    if refuse_when_elevated(options.yes) {
+        return 1;
+    }
     use crate::ports::actions::ProcessControl as _;
     let control = crate::ports::actions::WindowsProcessControl;
     // Restore reads the manifest, not the live process: a PID that already
@@ -510,6 +513,9 @@ fn print_power_json(
 /// is printed (S1); with it, the previous GUID is recorded in a session
 /// before anything changes (S7/S10) and verified afterwards.
 pub fn run_power_plan(options: &PowerPlanOptions) -> i32 {
+    if refuse_when_elevated(options.yes) {
+        return 1;
+    }
     use crate::domain::session::normalize_guid;
     use crate::ports::actions::PowerPlanControl as _;
     let control = crate::ports::actions::WindowsPowerPlanControl;
@@ -1207,6 +1213,9 @@ pub struct SessionRestoreOptions {
 /// newest when no id is given) through the same engine path as the
 /// per-action restores. Without `--yes` it only prints the plan (S1).
 pub fn run_session_restore(options: &SessionRestoreOptions) -> i32 {
+    if refuse_when_elevated(options.yes) {
+        return 1;
+    }
     let dir = match session_store::default_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -1259,6 +1268,9 @@ pub struct StopOptions {
 /// `--yes`, only the plan is printed and nothing changes; with it, the
 /// engine validates against fresh state and runs one operation.
 pub fn run_stop(options: &StopOptions) -> i32 {
+    if refuse_when_elevated(options.yes) {
+        return 1;
+    }
     use crate::cli::args::StopTargetArg;
     use crate::ports::actions::ExternalControl as _;
     let control = crate::ports::actions::WindowsControl;
@@ -1418,6 +1430,20 @@ pub fn run_advise(options: &AdviseOptions) -> i32 {
     0
 }
 
+/// Plan S9, CLI side: from an elevated console a confirmed change could
+/// reach processes the normal user cannot touch, and anything it launches
+/// would run elevated. Previews (no `--yes`) are always allowed. Returns
+/// true, after saying why, when the change must not run.
+fn refuse_when_elevated(confirmed: bool) -> bool {
+    if confirmed && crate::ports::elevation::is_elevated() {
+        eprintln!(
+            "Consola con permisos de administrador: esta herramienta no cambia nada desde ahí. Abre una consola normal y repite el comando."
+        );
+        return true;
+    }
+    false
+}
+
 pub struct CloseOptions {
     pub pid: u32,
     pub yes: bool,
@@ -1442,6 +1468,9 @@ pub fn run_force_close(options: &CloseOptions) -> i32 {
 }
 
 fn run_close_with(options: &CloseOptions, force: bool) -> i32 {
+    if refuse_when_elevated(options.yes) {
+        return 1;
+    }
     use crate::ports::actions::{ProcessControl as _, WindowsAppControl, WindowsProcessControl};
 
     let process = WindowsProcessControl;
@@ -1634,6 +1663,11 @@ mod tests {
         assert_eq!(level_label(PressureLevel::Watch), "Atención");
         assert_eq!(level_label(PressureLevel::High), "Alta");
         assert_eq!(level_label(PressureLevel::Critical), "Crítica");
+    }
+
+    #[test]
+    fn previews_are_never_refused_when_elevated() {
+        assert!(!refuse_when_elevated(false));
     }
 
     #[test]
