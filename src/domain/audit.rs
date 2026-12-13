@@ -1,13 +1,14 @@
 //! Audit trail for punctual actions that leave no reversible adjustment
-//! (plan section 6.4 step 7). Closing an app is A2 and forcing it is A3:
-//! both are recorded so the user can see what changed and when.
+//! (plan section 6.4 step 7). Closing an app is A2 and forcing it is A3;
+//! stopping WSL2 or Docker is A2 too. All are recorded so the user can see
+//! what changed and when.
 
 use serde::{Deserialize, Serialize};
 
 /// Schema of the audit file.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Punctual close operations, the only ones recorded for now.
+/// Punctual operations recorded in the audit trail.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseKind {
@@ -15,6 +16,18 @@ pub enum CloseKind {
     CloseApp,
     /// `TerminateProcess` after the graceful close failed (A3).
     ForceClose,
+    /// `wsl --shutdown` (A2). A service has no process identity: the entry
+    /// keeps `pid` 0, an empty `exe` and `start_time` 0.
+    StopWsl,
+    /// `docker desktop stop` (A2). Same identity rule as `StopWsl`.
+    StopDocker,
+}
+
+impl CloseKind {
+    /// True for the service stops, which have no process identity.
+    pub fn is_service(self) -> bool {
+        matches!(self, CloseKind::StopWsl | CloseKind::StopDocker)
+    }
 }
 
 /// Outcome of a close operation, in terms the history can explain.
@@ -54,6 +67,30 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
+    /// Entry for a WSL2 or Docker stop. `ok` maps to `Closed` (the service
+    /// stopped) or `Failed` (it was refused or did not stop).
+    pub fn service_stop(kind: CloseKind, ok: bool, message: &str, timestamp: String) -> Self {
+        let name = match kind {
+            CloseKind::StopDocker => "Docker",
+            _ => "WSL2",
+        };
+        Self {
+            schema_version: SCHEMA_VERSION,
+            timestamp,
+            kind,
+            pid: 0,
+            name: String::from(name),
+            exe: String::new(),
+            start_time: 0,
+            result: if ok {
+                CloseResult::Closed
+            } else {
+                CloseResult::Failed
+            },
+            message: message.to_owned(),
+        }
+    }
+
     /// True when the action did what the user asked for.
     pub fn ok(&self) -> bool {
         matches!(self.result, CloseResult::Closed)
@@ -86,6 +123,31 @@ mod tests {
         let back: AuditEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(back, entry());
         assert!(!back.ok());
+    }
+
+    #[test]
+    fn a_service_stop_has_no_process_identity_and_round_trips() {
+        let stopped = AuditEntry::service_stop(
+            CloseKind::StopDocker,
+            true,
+            "Docker se detuvo",
+            String::from("2026-12-12T10:00:00+00:00"),
+        );
+        assert_eq!((stopped.pid, stopped.start_time), (0, 0));
+        assert!(stopped.exe.is_empty());
+        assert_eq!(stopped.name, "Docker");
+        assert!(stopped.ok());
+        assert!(stopped.kind.is_service());
+        assert!(!CloseKind::CloseApp.is_service());
+        let json = serde_json::to_string(&stopped).unwrap();
+        assert!(json.contains("\"kind\":\"stop_docker\""));
+        let back: AuditEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stopped);
+
+        let failed =
+            AuditEntry::service_stop(CloseKind::StopWsl, false, "hay contenedores", String::new());
+        assert_eq!(failed.name, "WSL2");
+        assert!(!failed.ok());
     }
 
     #[test]

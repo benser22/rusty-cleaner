@@ -106,6 +106,12 @@ pub enum Msg {
         message: String,
         error: Option<String>,
     },
+    /// WSL2 or Docker was asked to stop (plan section 9, MVP).
+    ServiceStopDone {
+        target: StopTarget,
+        ok: bool,
+        message: String,
+    },
 }
 
 /// What the confirm dialog will actually do.
@@ -155,6 +161,23 @@ pub enum ResourcesSort {
 pub struct ClosePrompt {
     pub name: String,
     pub pid: u32,
+}
+
+/// Service the Rendimiento tab can stop once the user confirms (A2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopTarget {
+    Wsl,
+    Docker,
+}
+
+impl StopTarget {
+    /// Name shown in the dialog and in the status bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            StopTarget::Wsl => "WSL2",
+            StopTarget::Docker => "Docker",
+        }
+    }
 }
 
 /// Outcome of an analysis worker: findings, duplicate groups as
@@ -311,6 +334,8 @@ pub struct App {
     pub resources_restore_confirm: Option<String>,
     /// App close awaiting confirmation in the Rendimiento tab.
     pub resources_close_confirm: Option<ClosePrompt>,
+    /// WSL2/Docker stop awaiting confirmation in the Rendimiento tab.
+    pub resources_stop_confirm: Option<StopTarget>,
     /// Text being typed for a new exclusion in the Rendimiento tab.
     pub resources_exclusion_input: String,
     /// One-shot guard: the sampler thread starts on the first visit.
@@ -413,6 +438,7 @@ impl App {
             resources_group_detail: None,
             resources_restore_confirm: None,
             resources_close_confirm: None,
+            resources_stop_confirm: None,
             resources_exclusion_input: String::new(),
         }
     }
@@ -559,6 +585,54 @@ impl App {
                 name: seen.name,
                 message: outcome.message,
                 error,
+            });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// Stops WSL2 or Docker (A2) in a worker thread. The dialog already
+    /// confirmed; the engine reads the external state again and refuses
+    /// when containers appeared since the recommendation (stale plan).
+    pub fn start_stop_service(&mut self, ctx: &egui::Context, target: StopTarget) {
+        use crate::ports::actions::{ExternalControl as _, WindowsControl};
+
+        self.resources_stop_confirm = None;
+        self.busy = true;
+        self.status = format!("Deteniendo {}…", target.label());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let control = WindowsControl;
+            let seen = control.context();
+            let outcome = match target {
+                StopTarget::Wsl => crate::engine::actions::stop_wsl(&control, &seen, true),
+                StopTarget::Docker => crate::engine::actions::stop_docker(&control, &seen, true),
+            };
+            let kind = match target {
+                StopTarget::Wsl => crate::domain::audit::CloseKind::StopWsl,
+                StopTarget::Docker => crate::domain::audit::CloseKind::StopDocker,
+            };
+            let entry = crate::domain::audit::AuditEntry::service_stop(
+                kind,
+                outcome.ok,
+                &outcome.message,
+                chrono::Utc::now().to_rfc3339(),
+            );
+            let warning = match crate::storage::audit::default_path() {
+                Ok(path) => crate::storage::audit::append(&path, &entry)
+                    .err()
+                    .map(|error| format!("no se pudo escribir el historial: {error}")),
+                Err(error) => Some(format!("no se pudo resolver el historial: {error}")),
+            };
+            let mut message = outcome.message;
+            if let Some(warning) = warning {
+                message.push_str(&format!(" Aviso: {warning}."));
+            }
+            let _ = tx.send(Msg::ServiceStopDone {
+                target,
+                ok: outcome.ok,
+                message,
             });
             ctx.request_repaint();
         });
@@ -1496,7 +1570,8 @@ impl App {
                     | Msg::Analysis { .. }
                     | Msg::AnalysisClean { .. }
                     | Msg::SessionRestored { .. }
-                    | Msg::AppCloseDone { .. }),
+                    | Msg::AppCloseDone { .. }
+                    | Msg::ServiceStopDone { .. }),
                 ) => {
                     terminal = Some(msg);
                     break;
@@ -1825,6 +1900,21 @@ impl App {
                     status.push_str(&format!(" Aviso: {error}."));
                 }
                 self.status = status;
+            }
+            Some(Msg::ServiceStopDone {
+                target,
+                ok,
+                message,
+            }) => {
+                self.busy = false;
+                self.receiver = None;
+                // Distros, containers and the insights refresh on the next tick.
+                self.resources.request_reload();
+                self.status = if ok {
+                    format!("{}: {message}", target.label())
+                } else {
+                    format!("{}: no se detuvo. {message}", target.label())
+                };
             }
             None => {}
         }

@@ -204,6 +204,18 @@ impl ProcessSortArg {
 /// Subcommands of `resources session`; listing is read-only.
 #[derive(Subcommand, Debug)]
 pub enum SessionAction {
+    /// Shows what a preset would change, without touching anything
+    /// (read-only; the session starts only with `start --yes`)
+    Preview {
+        /// Preset token: light, work or game (ligero, trabajo, juego)
+        #[arg(value_name = "PRESET")]
+        preset: String,
+        /// Duration override in minutes (15–240)
+        #[arg(long)]
+        minutes: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Pending sessions with their recorded changes
     List {
         #[arg(long)]

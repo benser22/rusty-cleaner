@@ -19,6 +19,13 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 /// External context (`wsl -l --running`, `docker ps`) refresh cadence.
 const EXTERNAL_EVERY: u32 = 8;
 
+/// One history sample every 30 s, kept for an hour (120 samples). The
+/// trend rules need a window of at least 10 minutes (plan section 5.5);
+/// at one sample per tick the old cap of 150 covered only ~5 minutes, so
+/// those rules could never fire.
+const HISTORY_EVERY: Duration = Duration::from_secs(30);
+const HISTORY_CAP: usize = 120;
+
 /// How many audit entries the read-only history panel shows.
 const HISTORY_LIMIT: usize = 10;
 
@@ -127,7 +134,7 @@ pub struct ResourcesLive {
     pub error: Option<String>,
     /// Last update, as a monotonically increasing tick counter.
     pub tick: u64,
-    /// Last 5 minutes of top-30 observations (plan section 5.5).
+    /// Last hour of top-30 observations, one every 30 s (plan section 5.5).
     pub history: std::sync::Arc<Vec<crate::domain::resources::TrendSample>>,
     /// Stored reversible sessions, newest first (read-only panel).
     pub sessions: Vec<SessionSummary>,
@@ -142,6 +149,10 @@ pub struct ResourcesShared {
     live: Mutex<ResourcesLive>,
     /// True while the Rendimiento tab is on screen.
     pub active: AtomicBool,
+    /// True while the window is minimized: the sampler rests. With any
+    /// other tab on screen it keeps sampling every 5 s, so the observation
+    /// windows of the rules (idle, trend) keep filling.
+    pub paused: AtomicBool,
     /// The sampler stops when the window closes.
     pub stop: AtomicBool,
     /// Asks the sampler to reload sessions and history on its next tick.
@@ -159,6 +170,7 @@ impl ResourcesShared {
         ResourcesShared {
             live: Mutex::new(ResourcesLive::default()),
             active: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             reload: AtomicBool::new(false),
         }
@@ -196,9 +208,11 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
     let mut tracker = PressureTracker::default();
     let mut samples = 0u32;
     let mut tick: u64 = 0;
-    // Last 5 minutes of top-30 process observations (plan section 5.5).
+    // Last hour of top-30 process observations, one every 30 s.
     let mut history: std::collections::VecDeque<crate::domain::resources::TrendSample> =
         std::collections::VecDeque::new();
+    let mut last_history: Option<std::time::Instant> = None;
+    let mut history_view: Arc<Vec<crate::domain::resources::TrendSample>> = Arc::new(Vec::new());
     let mut external = crate::domain::resources::ExternalContext::default();
     let mut ticks_since_external = EXTERNAL_EVERY;
     let mut sessions: Vec<SessionSummary> = Vec::new();
@@ -222,9 +236,13 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
             return;
         }
         let active = shared.active.load(Ordering::Relaxed);
+        let paused = shared.paused.load(Ordering::Relaxed);
         // A restore just finished: read the session list again now.
         let reload = shared.reload.swap(false, Ordering::Relaxed);
-        if active || samples == 0 || reload {
+        // Observation windows (10 min of trend, quiet processes) need
+        // samples even with another tab on screen: the sampler only rests
+        // while the window is minimized.
+        if samples == 0 || reload || !paused {
             if reload {
                 ticks_since_external = EXTERNAL_EVERY;
             }
@@ -269,7 +287,10 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
             };
             let mut top: Vec<&crate::domain::resources::ProcessFacts> =
                 snapshot.processes.iter().collect();
-            top.sort_by_key(|p| std::cmp::Reverse(p.private_bytes));
+            // Processes whose private bytes cannot be read (vmmem, protected
+            // services) still enter the history by working set; otherwise
+            // the idle rules would never see them.
+            top.sort_by_key(|p| std::cmp::Reverse(p.private_bytes.unwrap_or(p.working_set)));
             for process in top.into_iter().take(30) {
                 trend_sample.processes.insert(
                     process.pid,
@@ -286,19 +307,22 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                     },
                 );
             }
-            history.push_back(trend_sample);
-            while history.len() > 150 {
-                history.pop_front();
+            if last_history.is_none_or(|at| at.elapsed() >= HISTORY_EVERY) {
+                last_history = Some(std::time::Instant::now());
+                history.push_back(trend_sample);
+                while history.len() > HISTORY_CAP {
+                    history.pop_front();
+                }
+                history_view = Arc::new(history.iter().cloned().collect());
             }
             let insights = advice::evaluate(
                 &snapshot,
                 pressure,
                 &exclusions,
                 &external,
-                history.make_contiguous(),
+                &history_view,
                 now,
             );
-            let history = std::sync::Arc::new(history.make_contiguous().to_vec());
             shared.write(ResourcesLive {
                 snapshot: Some(snapshot),
                 pressure,
@@ -306,7 +330,7 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
                 insights,
                 error: None,
                 tick,
-                history,
+                history: Arc::clone(&history_view),
                 sessions: sessions.clone(),
                 audit: audit.clone(),
                 interrupted: interrupted.clone(),

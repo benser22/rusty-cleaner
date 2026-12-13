@@ -43,7 +43,7 @@ impl Exclusions {
 const MIN_AGE_SECS: u64 = 300;
 
 /// System processes that never appear as action targets.
-const NEVER_TARGET: [&str; 12] = [
+pub(crate) const NEVER_TARGET: [&str; 12] = [
     "system",
     "registry",
     "smss.exe",
@@ -102,11 +102,11 @@ pub fn evaluate(
         commit_rule(memory, &snapshot.processes, &mut insights);
         paging_rule(memory, &mut insights);
     }
-    wsl_rule(&snapshot.processes, external, now_epoch_secs, &mut insights);
-    docker_rule(&snapshot.processes, external, now_epoch_secs, &mut insights);
+    wsl_rule(&snapshot.processes, external, history, &mut insights);
+    docker_rule(&snapshot.processes, external, history, &mut insights);
     browser_rule(&snapshot.processes, &mut insights);
-    electron_rule(&snapshot.processes, now_epoch_secs, &mut insights);
-    dev_server_rule(&snapshot.processes, now_epoch_secs, &mut insights);
+    electron_rule(&snapshot.processes, history, &mut insights);
+    dev_server_rule(&snapshot.processes, history, &mut insights);
     explorer_rule(&snapshot.processes, &mut insights);
     cpu_hog_rule(
         &snapshot.processes,
@@ -130,14 +130,47 @@ pub fn evaluate(
     }
     sampling_denied_rule(&snapshot.processes, &mut insights);
 
-    insights.sort_by_key(|i| std::cmp::Reverse(i.priority));
-    insights.truncate(3);
-    if insights.is_empty() {
+    // User exclusions win over every rule, not only the CPU ones.
+    insights.retain(|insight| !is_excluded(insight, snapshot, exclusions));
+    // A notice about unreadable processes is not a problem: it must not
+    // hide the «all clear» state on a normal, non-elevated Windows.
+    if insights
+        .iter()
+        .all(|i| i.code == InsightCode::SamplingDenied)
+    {
         if let Some(pressure) = pressure.filter(|p| p.score < 30) {
             insights.push(all_clear(pressure, snapshot.memory.as_ref()));
         }
     }
+    insights.sort_by_key(|i| std::cmp::Reverse(i.priority));
+    insights.truncate(3);
     insights
+}
+
+/// True when the app an insight talks about is in the user's exclusions.
+/// Insights name their target in `name` (or `hog_name`); matching goes by
+/// process name, or by the executable path of any running process with
+/// that name.
+fn is_excluded(insight: &Insight, snapshot: &Snapshot, exclusions: &Exclusions) -> bool {
+    if exclusions.apps.is_empty() && exclusions.exes.is_empty() {
+        return false;
+    }
+    let Some(name) = insight
+        .evidence
+        .get("name")
+        .or_else(|| insight.evidence.get("hog_name"))
+        .and_then(|value| value.as_str())
+    else {
+        return false;
+    };
+    exclusions
+        .apps
+        .iter()
+        .any(|app| app.eq_ignore_ascii_case(name))
+        || snapshot
+            .processes
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(name) && exclusions.blocks(p))
 }
 
 /// True when an action may target this process (plan section 5.7).
@@ -150,22 +183,30 @@ fn eligible(process: &ProcessFacts, now_epoch_secs: u64) -> bool {
         && !process.name.eq_ignore_ascii_case("rusty-cleaner.exe")
 }
 
-/// Processes older than `min_age` seconds with CPU below `max_cpu`.
-fn quiet_old_processes(
-    processes: &[ProcessFacts],
-    now_epoch_secs: u64,
-    min_age: u64,
+/// Seconds a process stayed under `max_cpu`, counted back from the newest
+/// history sample. History samples are 30 s apart, so a CPU spike between
+/// two samples goes unseen. `None` when the newest sample does not show the
+/// process quiet: an «idle» claim must rest on what was observed, never on
+/// the age of the process.
+fn quiet_for(
+    history: &[crate::domain::resources::TrendSample],
+    pid: u32,
+    name: &str,
     max_cpu: f32,
-) -> Vec<ProcessFacts> {
-    processes
-        .iter()
-        .filter(|p| {
-            p.start_time > 0
-                && now_epoch_secs.saturating_sub(p.start_time) >= min_age
-                && p.cpu_percent < max_cpu
-        })
-        .cloned()
-        .collect()
+) -> Option<u64> {
+    let mut newest = None;
+    let mut oldest = 0;
+    for sample in history.iter().rev() {
+        let quiet = sample.processes.get(&pid).is_some_and(|entry| {
+            entry.name.eq_ignore_ascii_case(name) && entry.cpu_percent < max_cpu
+        });
+        if !quiet {
+            break;
+        }
+        newest.get_or_insert(sample.epoch_secs);
+        oldest = sample.epoch_secs;
+    }
+    newest.map(|newest: u64| newest.saturating_sub(oldest))
 }
 
 fn gb(bytes: u64) -> f64 {
@@ -257,30 +298,31 @@ fn paging_rule(memory: &MemoryFacts, out: &mut Vec<Insight>) {
 fn wsl_rule(
     processes: &[ProcessFacts],
     external: &ExternalContext,
-    now: u64,
+    history: &[crate::domain::resources::TrendSample],
     out: &mut Vec<Insight>,
 ) {
     let Some(distros) = &external.wsl_running_distros else {
         return;
     };
     let containers = &external.docker_running_containers;
-    let Some(idle) = quiet_old_processes(processes, now, 600, 1.0)
-        .into_iter()
-        .find(|p| {
-            let name = p.name.to_ascii_lowercase();
-            (name == "vmmem" || name == "vmmemwsl") && p.working_set > 1 << 30
-        })
+    let Some(idle) = processes.iter().find(|p| {
+        let name = p.name.to_ascii_lowercase();
+        (name == "vmmem" || name == "vmmemwsl") && p.working_set > 1 << 30 && p.cpu_percent < 1.0
+    }) else {
+        return;
+    };
+    // Ten observed quiet minutes, not ten minutes of process age.
+    let Some(observed) = quiet_for(history, idle.pid, &idle.name, 1.0).filter(|secs| *secs >= 600)
     else {
         return;
     };
     let empty_containers = containers.as_ref().is_some_and(Vec::is_empty);
     if !distros.is_empty() && empty_containers {
-        let observed = now.saturating_sub(idle.start_time);
         out.push(Insight {
             code: InsightCode::WslIdle,
             confidence: Confidence::High,
             title: format!(
-                "WSL2 retiene {} con CPU baja durante {} observados.",
+                "WSL2 retiene {} con CPU baja y sin contenedores desde hace {} observados.",
                 gb_str(idle.working_set),
                 minutes_str(observed)
             ),
@@ -289,6 +331,7 @@ fn wsl_rule(
                 "cpu_percent": idle.cpu_percent,
                 "running_distros": distros,
                 "running_containers": 0,
+                "minutes_observed": observed / 60,
             }),
             action: Some(ActionSuggestion {
                 kind: ActionKind::StopWsl,
@@ -302,7 +345,7 @@ fn wsl_rule(
 fn docker_rule(
     processes: &[ProcessFacts],
     external: &ExternalContext,
-    now: u64,
+    history: &[crate::domain::resources::TrendSample],
     out: &mut Vec<Insight>,
 ) {
     let Some(up) = external.docker_up else {
@@ -316,23 +359,25 @@ fn docker_rule(
     {
         return;
     }
-    let Some(idle) = quiet_old_processes(processes, now, 600, 1.0)
-        .into_iter()
-        .find(|p| {
-            let name = p.name.to_ascii_lowercase();
-            (name == "com.docker.backend.exe" || name == "docker-desktop.exe")
-                && p.working_set > 300 << 20
-        })
+    let Some(idle) = processes.iter().find(|p| {
+        let name = p.name.to_ascii_lowercase();
+        (name == "com.docker.backend.exe" || name == "docker-desktop.exe")
+            && p.working_set > 300 << 20
+            && p.cpu_percent < 1.0
+    }) else {
+        return;
+    };
+    let Some(observed) = quiet_for(history, idle.pid, &idle.name, 1.0).filter(|secs| *secs >= 600)
     else {
         return;
     };
-    let observed = now.saturating_sub(idle.start_time);
     out.push(Insight {
         code: InsightCode::DockerIdle,
         confidence: Confidence::High,
         title: format!(
-            "Docker está en ejecución sin contenedores y retiene {}.",
-            gb_str(idle.working_set)
+            "Docker está en ejecución sin contenedores y retiene {}, con CPU baja desde hace {} observados.",
+            gb_str(idle.working_set),
+            minutes_str(observed)
         ),
         evidence: json!({
             "memory_bytes": idle.working_set,
@@ -349,23 +394,6 @@ fn docker_rule(
 }
 
 fn browser_rule(processes: &[ProcessFacts], out: &mut Vec<Insight>) {
-    let mut names: Vec<String> = BROWSERS
-        .iter()
-        .filter_map(|browser| {
-            let group: Vec<&ProcessFacts> = processes
-                .iter()
-                .filter(|p| p.name.eq_ignore_ascii_case(browser))
-                .collect();
-            (!group.is_empty()).then(|| {
-                group
-                    .iter()
-                    .map(|p| p.name.clone())
-                    .next()
-                    .unwrap_or_else(|| (*browser).to_owned())
-            })
-        })
-        .collect();
-    let _ = &mut names;
     for browser in BROWSERS {
         let group: Vec<&ProcessFacts> = processes
             .iter()
@@ -400,38 +428,40 @@ fn browser_rule(processes: &[ProcessFacts], out: &mut Vec<Insight>) {
     }
 }
 
-fn electron_rule(processes: &[ProcessFacts], now: u64, out: &mut Vec<Insight>) {
+fn electron_rule(
+    processes: &[ProcessFacts],
+    history: &[crate::domain::resources::TrendSample],
+    out: &mut Vec<Insight>,
+) {
     for app in ELECTRON_APPS {
         let group: Vec<&ProcessFacts> = processes
             .iter()
             .filter(|p| p.name.eq_ignore_ascii_case(app))
             .collect();
         let total: u64 = group.iter().map(|p| p.working_set).sum();
-        let quiet = group.iter().all(|p| p.cpu_percent < 1.0)
-            && group
-                .iter()
-                .all(|p| now.saturating_sub(p.start_time) >= 1800);
+        let quiet = group.iter().all(|p| p.cpu_percent < 1.0);
         let foreground = group.iter().any(|p| p.is_foreground);
-        if total > 500 << 20 && quiet && !foreground {
-            let oldest = group
-                .iter()
-                .map(|p| p.start_time)
-                .min()
-                .unwrap_or(now)
-                .min(now);
+        // Quiet time comes from the history of the biggest process.
+        let observed = group
+            .iter()
+            .max_by_key(|p| p.working_set)
+            .and_then(|main| quiet_for(history, main.pid, &main.name, 1.0))
+            .filter(|secs| *secs >= 1800);
+        if let Some(observed) = observed.filter(|_| total > 500 << 20 && quiet && !foreground) {
             out.push(Insight {
                 code: InsightCode::ElectronIdle,
                 confidence: Confidence::Medium,
                 title: format!(
-                    "{} está en segundo plano con {} y CPU baja desde hace {}.",
+                    "{} está en segundo plano con {} y CPU baja desde hace {} observados.",
                     app.trim_end_matches(".exe"),
                     gb_str(total),
-                    minutes_str(now.saturating_sub(oldest))
+                    minutes_str(observed)
                 ),
                 evidence: json!({
                     "name": app,
                     "memory_bytes": total,
                     "foreground": false,
+                    "minutes_observed": observed / 60,
                 }),
                 action: Some(ActionSuggestion {
                     kind: ActionKind::CloseApp,
@@ -444,23 +474,37 @@ fn electron_rule(processes: &[ProcessFacts], now: u64, out: &mut Vec<Insight>) {
     }
 }
 
-fn dev_server_rule(processes: &[ProcessFacts], now: u64, out: &mut Vec<Insight>) {
-    for idle in quiet_old_processes(processes, now, 1800, 1.0) {
+fn dev_server_rule(
+    processes: &[ProcessFacts],
+    history: &[crate::domain::resources::TrendSample],
+    out: &mut Vec<Insight>,
+) {
+    for idle in processes {
         let is_dev = DEV_PROCESSES.contains(&idle.name.to_ascii_lowercase().as_str());
-        if is_dev && idle.working_set > 500 << 20 {
+        // Cheap checks first: the history is only walked for real candidates.
+        let observed = (is_dev
+            && idle.working_set > 500 << 20
+            && idle.cpu_percent < 1.0
+            && !idle.is_foreground)
+            .then(|| quiet_for(history, idle.pid, &idle.name, 1.0))
+            .flatten()
+            .filter(|secs| *secs >= 1800);
+        if let Some(observed) = observed {
             out.push(Insight {
                 code: InsightCode::DevServerIdle,
                 confidence: Confidence::Medium,
                 title: format!(
-                    "{} retiene {} con CPU baja durante más de 30 min.",
+                    "{} retiene {} con CPU baja desde hace {} observados.",
                     idle.name.trim_end_matches(".exe"),
-                    gb_str(idle.working_set)
+                    gb_str(idle.working_set),
+                    minutes_str(observed)
                 ),
                 evidence: json!({
                     "pid": idle.pid,
                     "name": idle.name,
                     "memory_bytes": idle.working_set,
                     "cpu_percent": idle.cpu_percent,
+                    "minutes_observed": observed / 60,
                 }),
                 action: Some(ActionSuggestion {
                     kind: ActionKind::StopProcess,
@@ -519,7 +563,7 @@ fn cpu_hog_rule(
         code: InsightCode::BackgroundCpuHog,
         confidence: Confidence::High,
         title: format!(
-            "{} usa {} % de CPU en segundo plano durante más de 2 min.",
+            "{} usa {} % de CPU ahora, en segundo plano.",
             hog.name.trim_end_matches(".exe"),
             format!("{}", hog.cpu_percent.round()).replace('.', ",")
         ),
@@ -808,7 +852,7 @@ fn sampling_denied_rule(processes: &[ProcessFacts], out: &mut Vec<Insight>) {
         ),
         evidence: json!({ "denied_processes": denied }),
         action: None,
-        priority: 95,
+        priority: 5,
     });
 }
 
@@ -824,7 +868,7 @@ fn all_clear(pressure: Pressure, memory: Option<&MemoryFacts>) -> Insight {
             "available_gb": memory.map(|m| (m.available_gb() * 10.0).round() / 10.0),
         }),
         action: None,
-        priority: 0,
+        priority: 10,
     }
 }
 
@@ -878,6 +922,35 @@ mod tests {
 
     fn no_external() -> ExternalContext {
         ExternalContext::default()
+    }
+
+    /// `minutes` of quiet observations of one process, one sample every
+    /// 30 s, ending at `now()`.
+    fn quiet_history(
+        pid: u32,
+        name: &str,
+        minutes: u64,
+    ) -> Vec<crate::domain::resources::TrendSample> {
+        use crate::domain::resources::{TrendEntry, TrendSample};
+        (0..=minutes * 2)
+            .map(|step| {
+                let mut sample = TrendSample {
+                    epoch_secs: now() - minutes * 60 + step * 30,
+                    processes: std::collections::BTreeMap::new(),
+                };
+                sample.processes.insert(
+                    pid,
+                    TrendEntry {
+                        name: name.to_owned(),
+                        exe: String::new(),
+                        private_bytes: Some(1 << 30),
+                        cpu_percent: 0.2,
+                        is_foreground: false,
+                    },
+                );
+                sample
+            })
+            .collect()
     }
 
     fn calm_pressure() -> Pressure {
@@ -943,7 +1016,15 @@ mod tests {
 
         // Meets the condition.
         let idle = snapshot(vec![process(7, "vmmem", 2048, 0.1, 2520)]);
-        let insights = evaluate(&idle, None, &Exclusions::default(), &external, &[], now());
+        let history = quiet_history(7, "vmmem", 15);
+        let insights = evaluate(
+            &idle,
+            None,
+            &Exclusions::default(),
+            &external,
+            &history,
+            now(),
+        );
         assert!(insights.iter().any(|i| i.code == InsightCode::WslIdle));
 
         // Containers running: no idle claim.
@@ -963,7 +1044,15 @@ mod tests {
         external.docker_up = Some(true);
         external.docker_running_containers = Some(Vec::new());
         let idle = snapshot(vec![process(9, "com.docker.backend.exe", 1024, 0.2, 1800)]);
-        let insights = evaluate(&idle, None, &Exclusions::default(), &external, &[], now());
+        let history = quiet_history(9, "com.docker.backend.exe", 15);
+        let insights = evaluate(
+            &idle,
+            None,
+            &Exclusions::default(),
+            &external,
+            &history,
+            now(),
+        );
         assert!(insights.iter().any(|i| i.code == InsightCode::DockerIdle));
 
         external.docker_running_containers = Some(vec![String::from("web")]);
@@ -1124,7 +1213,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
-            &[],
+            &quiet_history(4, "slack.exe", 35),
             now()
         )
         .iter()
@@ -1139,7 +1228,7 @@ mod tests {
             None,
             &Exclusions::default(),
             &no_external(),
-            &[],
+            &quiet_history(11, "node.exe", 35),
             now()
         )
         .iter()
@@ -1486,6 +1575,82 @@ mod tests {
         assert!(!insights
             .iter()
             .any(|i| i.code == InsightCode::SessionPending));
+    }
+
+    #[test]
+    fn idle_claims_need_observed_quiet_time_not_only_process_age() {
+        let mut external = no_external();
+        external.wsl_running_distros = Some(vec![String::from("Ubuntu")]);
+        external.docker_running_containers = Some(Vec::new());
+        let vm = snapshot(vec![process(7, "vmmem", 2048, 0.1, 7200)]);
+        let fires = |history: &[crate::domain::resources::TrendSample]| {
+            evaluate(&vm, None, &Exclusions::default(), &external, history, now())
+                .iter()
+                .any(|i| i.code == InsightCode::WslIdle)
+        };
+        // Old process, but nothing observed yet: no claim.
+        assert!(!fires(&[]));
+        // Only five quiet minutes seen: still no claim.
+        assert!(!fires(&quiet_history(7, "vmmem", 5)));
+        assert!(fires(&quiet_history(7, "vmmem", 15)));
+
+        // A CPU spike eight minutes ago restarts the quiet window.
+        let mut spiked = quiet_history(7, "vmmem", 15);
+        let spike_at = now() - 8 * 60;
+        for sample in &mut spiked {
+            if sample.epoch_secs == spike_at {
+                if let Some(entry) = sample.processes.get_mut(&7) {
+                    entry.cpu_percent = 40.0;
+                }
+            }
+        }
+        assert!(!fires(&spiked));
+
+        // A different process that reuses the PID does not inherit the quiet time.
+        assert!(!fires(&quiet_history(7, "other.exe", 15)));
+    }
+
+    #[test]
+    fn exclusions_hide_any_rule_not_only_the_cpu_ones() {
+        let idle = snapshot(vec![process(4, "slack.exe", 800, 0.2, 2400)]);
+        let history = quiet_history(4, "slack.exe", 35);
+        let shown = evaluate(
+            &idle,
+            None,
+            &Exclusions::default(),
+            &no_external(),
+            &history,
+            now(),
+        );
+        assert!(shown.iter().any(|i| i.code == InsightCode::ElectronIdle));
+
+        let mut exclusions = Exclusions::default();
+        exclusions.apps.push(String::from("Slack.exe"));
+        let hidden = evaluate(&idle, None, &exclusions, &no_external(), &history, now());
+        assert!(!hidden.iter().any(|i| i.code == InsightCode::ElectronIdle));
+    }
+
+    #[test]
+    fn the_protected_processes_notice_does_not_hide_the_all_clear() {
+        let mut processes = vec![process(1, "notepad.exe", 30, 0.0, 3600)];
+        for i in 0..6 {
+            let mut protected =
+                process(10 + i, format!("protected{i}.exe").as_str(), 50, 0.0, 3600);
+            protected.access_denied = true;
+            processes.push(protected);
+        }
+        let insights = evaluate(
+            &snapshot(processes),
+            Some(calm_pressure()),
+            &Exclusions::default(),
+            &no_external(),
+            &[],
+            now(),
+        );
+        assert_eq!(insights[0].code, InsightCode::AllClear);
+        assert!(insights
+            .iter()
+            .any(|i| i.code == InsightCode::SamplingDenied));
     }
 
     #[test]

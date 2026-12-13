@@ -48,6 +48,51 @@ pub enum OnAppExit {
     ExpiresWithProcess,
 }
 
+/// Built-in relief-session presets (plan 6.6). A preset only proposes
+/// reversible, low-risk changes; nothing is applied without confirmation.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    /// Efficiency mode on the top background CPU consumers.
+    Light,
+    /// Efficiency on sync/chat/media apps plus the Balanced plan.
+    Work,
+    /// Efficiency on overlays/chat, idle dev services stopped, High
+    /// performance on wall power.
+    Game,
+}
+
+impl Preset {
+    /// Parses the CLI/JSON token (`light`, `work`, `game`; Spanish
+    /// synonyms accepted on the command line).
+    pub fn parse(token: &str) -> Option<Preset> {
+        match token.to_ascii_lowercase().as_str() {
+            "light" | "ligero" => Some(Preset::Light),
+            "work" | "trabajo" => Some(Preset::Work),
+            "game" | "juego" => Some(Preset::Game),
+            _ => None,
+        }
+    }
+
+    /// Default duration of the preset in minutes.
+    pub fn default_minutes(self) -> u64 {
+        match self {
+            Preset::Light => 30,
+            Preset::Work => 60,
+            Preset::Game => 120,
+        }
+    }
+
+    /// Name shown to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Light => "Ligero",
+            Preset::Work => "Trabajo",
+            Preset::Game => "Juego",
+        }
+    }
+}
+
 /// One reversible process adjustment: identity, previous state and applied
 /// state. `exe` and `start_time` are part of the identity, so a reused PID is
 /// never touched (S4).

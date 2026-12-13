@@ -1,12 +1,13 @@
 //! Rendimiento tab: live, read-only view of memory, pressure and the
 //! consumers. The sampler thread updates the shared state; this view
-//! only paints. No action runs from here yet (plan section 9, Fase 3).
+//! only paints. Anything that changes the system opens a confirmation
+//! dialog first.
 
 use eframe::egui;
 
 use crate::domain::resources::{Pressure, PressureLevel};
 use crate::gui::state::resources::{ResourcesLive, SessionSummary};
-use crate::gui::state::{App, ClosePrompt};
+use crate::gui::state::{App, ClosePrompt, StopTarget};
 use crate::gui::{theme, widgets};
 
 /// Thin bar: the sampling cadence and the read-only promise.
@@ -24,7 +25,7 @@ pub fn bar(app: &mut App, ctx: &egui::Context) {
                 }),
         )
         .show(ctx, |ui| {
-            ui.label("Muestreo cada 2 s. Nada se modifica sin tu confirmación.");
+            ui.label("Muestreo cada 2 s aquí y cada 5 s en las otras pestañas. Nada se modifica sin tu confirmación.");
         });
 }
 
@@ -45,9 +46,9 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(2.0);
             estado_panel(ui, &live);
             ui.add_space(12.0);
-            consumers_table(app, &live, ui);
-            ui.add_space(8.0);
             recommendations(app, &live, ui);
+            ui.add_space(12.0);
+            consumers_table(app, &live, ui);
             ui.add_space(8.0);
             sessions_and_history(app, &live, ui);
             ui.add_space(8.0);
@@ -86,6 +87,7 @@ fn estado_panel(ui: &mut egui::Ui, live: &ResourcesLive) {
                         ui.label("(estimada: sin datos de paginación)");
                     }
                 });
+                ui.label(level_hint(pressure.level));
             }
         }
         ui.add_space(4.0);
@@ -135,6 +137,52 @@ fn chip_face(pressure: Pressure) -> (&'static str, egui::Color32) {
         PressureLevel::Watch => ("Atención", theme::REVIEW_YELLOW),
         PressureLevel::High => ("Alta", theme::REVIEW_YELLOW),
         PressureLevel::Critical => ("Crítica", theme::DANGER),
+    }
+}
+
+/// One plain sentence under the pressure chip: what the level means for
+/// the user, so a number never works as an alarm by itself.
+fn level_hint(level: PressureLevel) -> &'static str {
+    match level {
+        PressureLevel::Relaxed => "Todo en orden. La memoria en uso incluye la caché de Windows.",
+        PressureLevel::Watch => "Hay poca holgura, pero no hace falta actuar todavía.",
+        PressureLevel::High => "La memoria va justa. Mira las recomendaciones.",
+        PressureLevel::Critical => "El equipo está paginando mucho. Cerrar apps pesadas ayuda.",
+    }
+}
+
+fn confidence_label(confidence: crate::domain::assessment::Confidence) -> &'static str {
+    use crate::domain::assessment::Confidence;
+    match confidence {
+        Confidence::High => "alta",
+        Confidence::Medium => "media",
+        Confidence::Low => "baja",
+    }
+}
+
+/// Button a recommendation offers in its own row.
+enum InlineAction {
+    Stop(StopTarget),
+    Close { pid: u32, name: String },
+}
+
+/// The one action of a recommendation that this tab can run. It always
+/// opens a confirmation dialog; nothing runs from the row itself.
+fn insight_action(
+    live: &ResourcesLive,
+    insight: &crate::domain::resources::Insight,
+) -> Option<InlineAction> {
+    use crate::domain::resources::ActionKind;
+    match insight.action.as_ref().map(|action| action.kind)? {
+        ActionKind::StopWsl => Some(InlineAction::Stop(StopTarget::Wsl)),
+        ActionKind::StopDocker => Some(InlineAction::Stop(StopTarget::Docker)),
+        ActionKind::CloseApp => insight
+            .evidence
+            .get("name")
+            .and_then(|value| value.as_str())
+            .and_then(|name| close_target(live, name))
+            .map(|(pid, name)| InlineAction::Close { pid, name }),
+        _ => None,
     }
 }
 
@@ -334,6 +382,9 @@ fn consumers_table(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
     });
 }
 
+// Drawing a button is a side effect: it must not move into a match guard,
+// so the lint that suggests collapsing the arm does not apply here.
+#[allow(clippy::collapsible_match)]
 fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("Recomendaciones").strong());
     if live.insights.is_empty() {
@@ -345,12 +396,51 @@ fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
             widgets::hint(ui, &insight.title);
             continue;
         }
-        ui.horizontal(|ui| {
-            ui.label(format!("• {}", insight.title));
-            if widgets::button98(ui, "Detalle…", egui::vec2(90.0, 22.0), true) {
-                app.resources_detail = Some(index);
-            }
+        let action = insight_action(live, insight);
+        theme::sunken(ui, theme::PANEL_BG, true, |ui| {
+            ui.add(egui::Label::new(insight.title.as_str()).wrap_mode(egui::TextWrapMode::Wrap));
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Confianza {}",
+                        confidence_label(insight.confidence)
+                    ))
+                    .small(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match &action {
+                        Some(InlineAction::Stop(target)) => {
+                            if widgets::button98(
+                                ui,
+                                &format!("Detener {}…", target.label()),
+                                egui::vec2(140.0, 22.0),
+                                !app.busy,
+                            ) {
+                                app.resources_stop_confirm = Some(*target);
+                            }
+                        }
+                        Some(InlineAction::Close { pid, name }) => {
+                            if widgets::button98(
+                                ui,
+                                "Cerrar app…",
+                                egui::vec2(110.0, 22.0),
+                                !app.busy,
+                            ) {
+                                app.resources_close_confirm = Some(ClosePrompt {
+                                    name: name.clone(),
+                                    pid: *pid,
+                                });
+                            }
+                        }
+                        None => {}
+                    }
+                    if widgets::button98(ui, "Detalle…", egui::vec2(90.0, 22.0), true) {
+                        app.resources_detail = Some(index);
+                    }
+                });
+            });
         });
+        ui.add_space(4.0);
     }
 }
 
@@ -398,16 +488,10 @@ fn sessions_and_history(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) 
         }
     }
     if !live.audit.is_empty() {
-        ui.label("Últimos cierres:");
+        ui.label("Últimas acciones:");
         for entry in &live.audit {
             ui.horizontal(|ui| {
-                ui.label(format!(
-                    "• {} (PID {}): {} — {}",
-                    entry.name,
-                    entry.pid,
-                    close_kind_label(entry.kind),
-                    close_result_label(entry.result)
-                ));
+                ui.label(history_line(entry));
                 if reopenable(entry)
                     && widgets::button98(ui, "Reabrir…", egui::vec2(90.0, 20.0), !app.busy)
                 {
@@ -619,7 +703,34 @@ fn close_kind_label(kind: crate::domain::audit::CloseKind) -> &'static str {
     match kind {
         crate::domain::audit::CloseKind::CloseApp => "cierre amable",
         crate::domain::audit::CloseKind::ForceClose => "cierre forzado",
+        crate::domain::audit::CloseKind::StopWsl => "detener WSL2",
+        crate::domain::audit::CloseKind::StopDocker => "detener Docker",
     }
+}
+
+/// One history row: apps show their PID, services (WSL2, Docker) do not.
+fn history_line(entry: &crate::domain::audit::AuditEntry) -> String {
+    use crate::domain::audit::CloseResult;
+    if entry.kind.is_service() {
+        let result = if entry.result == CloseResult::Closed {
+            "detenido"
+        } else {
+            close_result_label(entry.result)
+        };
+        return format!(
+            "• {}: {} — {}",
+            entry.name,
+            close_kind_label(entry.kind),
+            result
+        );
+    }
+    format!(
+        "• {} (PID {}): {} — {}",
+        entry.name,
+        entry.pid,
+        close_kind_label(entry.kind),
+        close_result_label(entry.result)
+    )
 }
 
 fn close_result_label(result: crate::domain::audit::CloseResult) -> &'static str {
@@ -775,6 +886,96 @@ pub fn close_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Confirmation modal for stopping WSL2 or Docker (A2, plan section 7.7):
+/// four fixed rows. The worker reads the state again before it runs and
+/// refuses if containers appeared since the recommendation.
+pub fn stop_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(target) = app.resources_stop_confirm else {
+        return;
+    };
+    let (command, loses, keeps, returns) = match target {
+        StopTarget::Wsl => (
+            "wsl --shutdown",
+            "Las terminales Linux y los procesos en curso dentro de WSL2. Si Docker Desktop usa WSL2, también se detiene.",
+            "Tus archivos y las distros instaladas.",
+            "WSL2 arranca de nuevo al abrir una distro.",
+        ),
+        StopTarget::Docker => (
+            "docker desktop stop",
+            "Los contenedores en ejecución (ahora no hay ninguno).",
+            "Imágenes, volúmenes y configuración.",
+            "Con «docker desktop start» o abriendo Docker Desktop.",
+        ),
+    };
+
+    let mut proceed = false;
+    let mut open = true;
+    let mut closed = false;
+    egui::Window::new(egui::RichText::new("Detener servicio").strong())
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .fixed_size(egui::vec2(460.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::default()
+                .fill(theme::PANEL_BG)
+                .stroke(egui::Stroke::new(
+                    2.0_f32,
+                    egui::Color32::from_rgb(0x40, 0x40, 0x40),
+                ))
+                .inner_margin(10.0),
+        )
+        .show(ctx, |ui| {
+            widgets::title_strip(ui, "Detener servicio");
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(format!("{} — «{command}»", target.label())).strong());
+            ui.add_space(6.0);
+            for (title, text) in [
+                (
+                    "Qué hace",
+                    "Ejecuta ese comando y comprueba después que el servicio ya no responde.",
+                ),
+                ("Qué se pierde", loses),
+                ("Qué no cambia", keeps),
+                ("Cómo vuelve", returns),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("{title}:")).strong());
+                    ui.label(text);
+                });
+            }
+            ui.add_space(6.0);
+            ui.label("Si aparecen contenedores antes de ejecutar, no se detiene nada.");
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::button98(
+                    ui,
+                    &format!("Detener {}", target.label()),
+                    egui::vec2(130.0, 24.0),
+                    true,
+                ) {
+                    proceed = true;
+                }
+                if widgets::button98(ui, "Cancelar", egui::vec2(0.0, 24.0), true) {
+                    closed = true;
+                }
+            });
+        });
+
+    closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if closed {
+        app.resources_stop_confirm = None;
+        return;
+    }
+    if proceed {
+        app.start_stop_service(ctx, target);
+    } else if !open {
+        app.resources_stop_confirm = None;
+    }
+}
+
 /// Evidence modal of one recommendation (plan section 7.7): what it saw,
 /// what would happen if acted upon. Only closing an app has a button; the
 /// rest stays read-only for now.
@@ -796,6 +997,11 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
             .get("name")
             .and_then(|value| value.as_str())
             .and_then(|name| close_target(&live, name)),
+        _ => None,
+    };
+    let stop = match insight.action.as_ref().map(|action| action.kind) {
+        Some(crate::domain::resources::ActionKind::StopWsl) => Some(StopTarget::Wsl),
+        Some(crate::domain::resources::ActionKind::StopDocker) => Some(StopTarget::Docker),
         _ => None,
     };
     let mut open = true;
@@ -820,7 +1026,7 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
             ui.add_space(8.0);
             ui.label(egui::RichText::new(&insight.title).strong());
             ui.add_space(6.0);
-            ui.label("Evidencia:");
+            ui.label("Datos medidos (detalle técnico):");
             theme::sunken(ui, theme::PANEL_BG, true, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -844,6 +1050,17 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
                         app.resources_detail = None;
                     }
                 }
+                if let Some(target) = stop {
+                    if widgets::button98(
+                        ui,
+                        &format!("Detener {}…", target.label()),
+                        egui::vec2(140.0, 24.0),
+                        !app.busy,
+                    ) {
+                        app.resources_stop_confirm = Some(target);
+                        app.resources_detail = None;
+                    }
+                }
             });
         });
     closed |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -853,7 +1070,7 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
 }
 
 /// What would happen if the offered action ran (plan section 5.8, one
-/// sentence). No button executes here yet (Fase 3).
+/// sentence). Buttons that run something ask for confirmation first.
 fn what_if(code: &crate::domain::resources::InsightCode) -> &'static str {
     use crate::domain::resources::InsightCode::*;
     match code {
@@ -861,10 +1078,10 @@ fn what_if(code: &crate::domain::resources::InsightCode) -> &'static str {
             "El detalle abriría la tabla de consumidores para revisar los tres mayores."
         }
         WslIdle => {
-            "Ejecutaría «wsl --shutdown»: se cierran las terminales Linux; los archivos no se borran y WSL2 vuelve al abrir una distro."
+            "«Detener WSL2…» ejecuta «wsl --shutdown» tras pedir confirmación: se cierran las terminales Linux; los archivos no se borran y WSL2 vuelve al abrir una distro."
         }
         DockerIdle => {
-            "Ejecutaría «docker desktop stop»: se detienen los contenedores; imágenes y volúmenes no se borran."
+            "«Detener Docker…» ejecuta «docker desktop stop» tras pedir confirmación: se detienen los contenedores; imágenes y volúmenes no se borran."
         }
         BrowserBackground => {
             "Abriría los procesos del navegador para revisarlos o cerrarlos uno a uno."
@@ -891,7 +1108,7 @@ fn what_if(code: &crate::domain::resources::InsightCode) -> &'static str {
             "Abriría el detalle con el consumo; quitarlo del arranque se hace en la pantalla de arranque."
         }
         SessionPending => {
-            "Restauraría la sesión anterior; el botón llega a esta pestaña en la fase 4."
+            "Restaura la sesión anterior desde el panel «Sesión e historial», con confirmación."
         }
         WindowsScan | IndexerBusy => {
             "Es temporal: esperar. No se desactiva ningún servicio."
@@ -1182,6 +1399,19 @@ mod tests {
         assert_eq!(session_change_label("low_priority"), "prioridad baja");
         assert_eq!(session_change_label("power_plan"), "plan de energía");
         assert_eq!(session_change_label("otro"), "ajuste reversible");
+    }
+
+    #[test]
+    fn history_rows_show_the_pid_only_for_apps() {
+        use crate::domain::audit::AuditEntry;
+        let stop = AuditEntry::service_stop(CloseKind::StopWsl, true, "", String::new());
+        assert_eq!(history_line(&stop), "• WSL2: detener WSL2 — detenido");
+        let refused = AuditEntry::service_stop(CloseKind::StopDocker, false, "", String::new());
+        assert_eq!(
+            history_line(&refused),
+            "• Docker: detener Docker — sigue en ejecución"
+        );
+        assert!(!reopenable(&stop));
     }
 
     #[test]

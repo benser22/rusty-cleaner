@@ -13,7 +13,7 @@ use crate::domain::audit::{
     AuditEntry, CloseKind, CloseResult, SCHEMA_VERSION as AUDIT_SCHEMA_VERSION,
 };
 use crate::domain::resources::{Pressure, PressureLevel, ProcessGroup, Snapshot};
-use crate::domain::session::{SessionManifest, SCHEMA_VERSION};
+use crate::domain::session::{Preset, SessionManifest, SCHEMA_VERSION};
 use crate::engine::monitor;
 use crate::ports::system::{SystemError, SystemProbe, WindowsProbe};
 use crate::storage::audit as audit_store;
@@ -967,6 +967,111 @@ pub struct SessionListOptions {
     pub json: bool,
 }
 
+pub struct SessionPreviewOptions {
+    pub preset: String,
+    pub minutes: Option<u64>,
+    pub json: bool,
+}
+
+/// Human-readable lines of a preset proposal (pure, so the CLI and the
+/// tests agree on the wording).
+fn preview_lines(plan: &crate::engine::presets::SessionPlan) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Preset {} ({} min): nada se aplica todavía.",
+        plan.preset.label(),
+        plan.minutes
+    )];
+    if plan.efficiency.is_empty() {
+        lines.push(String::from(
+            "· Modo eficiencia: no hay candidatos ahora mismo.",
+        ));
+    } else {
+        let targets: Vec<String> = plan
+            .efficiency
+            .iter()
+            .map(|target| format!("{} (PID {})", target.name, target.pid))
+            .collect();
+        lines.push(format!("· Modo eficiencia en: {}.", targets.join(", ")));
+    }
+    if let Some(guid) = &plan.power_plan {
+        lines.push(format!("· Plan de energía: {}.", power_plan_label(guid)));
+    }
+    if plan.stop_docker || plan.stop_wsl {
+        let services: Vec<&str> = [("Docker", plan.stop_docker), ("WSL", plan.stop_wsl)]
+            .into_iter()
+            .filter(|(_, yes)| *yes)
+            .map(|(name, _)| name)
+            .collect();
+        lines.push(format!(
+            "· Se detendrán si siguen activos: {}.",
+            services.join(" y ")
+        ));
+    }
+    lines.push(String::from(
+        "Para iniciar la sesión: resources session start (con --yes tras revisar).",
+    ));
+    lines
+}
+
+fn power_plan_label(guid: &str) -> &str {
+    match guid {
+        crate::engine::presets::BALANCED_GUID => "Equilibrado",
+        crate::engine::presets::HIGH_PERFORMANCE_GUID => "Alto rendimiento",
+        other => other,
+    }
+}
+
+/// Preset preview (read-only): shows what the session would propose for
+/// the current state of the machine. It never applies anything.
+pub fn run_session_preview(options: &SessionPreviewOptions) -> i32 {
+    let Some(preset) = Preset::parse(&options.preset) else {
+        eprintln!("preset no reconocido: usa light, work o game.");
+        return 2;
+    };
+    let minutes = options.minutes.unwrap_or(preset.default_minutes());
+    if !(15..=240).contains(&minutes) {
+        eprintln!("los minutos deben estar entre 15 y 240.");
+        return 2;
+    }
+    let mut probe = match WindowsProbe::new() {
+        Ok(probe) => probe,
+        Err(error) => {
+            eprintln!("no se pudo leer el estado del sistema: {error}");
+            return 1;
+        }
+    };
+    // Warm-up so the CPU share covers a real interval.
+    let _ = probe.processes();
+    let _ = probe.cpu();
+    std::thread::sleep(Duration::from_millis(800));
+
+    let memory = probe.memory().ok();
+    let cpu = probe.cpu().ok();
+    let processes = probe.processes().unwrap_or_default();
+    let snapshot = monitor::snapshot(0, memory, cpu, processes);
+    let mut external = crate::ports::system::read_external_context();
+    let exclusions = crate::storage::exclusions::default_path()
+        .map(|path| crate::storage::exclusions::load_from(&path))
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let plan =
+        crate::engine::presets::plan(preset, minutes, &snapshot, &exclusions, &external, now);
+    external.pending_changes = 0;
+
+    if options.json {
+        println!("{}", serde_json::to_string(&plan).unwrap_or_default());
+    } else {
+        for line in preview_lines(&plan) {
+            println!("{line}");
+        }
+    }
+    let _ = std::io::stdout().flush();
+    0
+}
+
 fn session_kind_label(kind: &str) -> &'static str {
     match kind {
         "efficiency_mode" => "modo eficiencia",
@@ -1163,6 +1268,30 @@ pub fn run_stop(options: &StopOptions) -> i32 {
         StopTargetArg::Wsl => crate::engine::actions::stop_wsl(&control, &seen, confirmed),
         StopTargetArg::Docker => crate::engine::actions::stop_docker(&control, &seen, confirmed),
     };
+    // Only a confirmed run is recorded: a preview changes nothing.
+    let audit_warning = if confirmed {
+        let kind = match options.target {
+            StopTargetArg::Wsl => CloseKind::StopWsl,
+            StopTargetArg::Docker => CloseKind::StopDocker,
+        };
+        let entry = AuditEntry::service_stop(
+            kind,
+            outcome.ok,
+            &outcome.message,
+            chrono::Utc::now().to_rfc3339(),
+        );
+        match audit_store::default_path() {
+            Ok(path) => audit_store::append(&path, &entry)
+                .err()
+                .map(|error| error.to_string()),
+            Err(error) => Some(error.to_string()),
+        }
+    } else {
+        None
+    };
+    if let Some(warning) = &audit_warning {
+        eprintln!("Aviso: no se pudo escribir el historial: {warning}");
+    }
     if options.json {
         #[derive(serde::Serialize)]
         struct StopReport {
@@ -1279,6 +1408,11 @@ pub fn run_advise(options: &AdviseOptions) -> i32 {
                 println!("  Acción disponible (riesgo {}).", risk_label(action.risk));
             }
         }
+    }
+    if !options.json {
+        println!(
+            "Nota: la CLI toma una sola lectura. Las recomendaciones de «inactivo» (WSL2, Docker, Electron, servidores de desarrollo) necesitan observación continua: usa la pestaña Rendimiento."
+        );
     }
     let _ = std::io::stdout().flush();
     0
@@ -1438,16 +1572,26 @@ pub fn run_history(options: &HistoryOptions) -> i32 {
         println!("No hay acciones registradas todavía.");
     } else {
         for entry in &entries {
+            let who = if entry.kind.is_service() {
+                entry.name.clone()
+            } else {
+                format!("{} (PID {})", entry.name, entry.pid)
+            };
+            let result = if entry.kind.is_service() && entry.result == CloseResult::Closed {
+                "detenido"
+            } else {
+                close_result_label(entry.result)
+            };
             println!(
-                "{} · {} · {} (PID {}) → {}",
+                "{} · {} · {} → {}",
                 entry.timestamp,
                 match entry.kind {
                     CloseKind::CloseApp => "cerrar",
                     CloseKind::ForceClose => "forzar",
+                    CloseKind::StopWsl | CloseKind::StopDocker => "detener",
                 },
-                entry.name,
-                entry.pid,
-                close_result_label(entry.result)
+                who,
+                result
             );
         }
     }
@@ -1505,6 +1649,42 @@ mod tests {
         assert!(cut.chars().count() <= 24);
         assert!(cut.ends_with('…'));
         assert_eq!(truncate("corto", 24), "corto");
+    }
+
+    #[test]
+    fn preview_lines_describe_targets_power_and_services() {
+        let plan = crate::engine::presets::SessionPlan {
+            preset: Preset::Game,
+            minutes: 120,
+            efficiency: vec![crate::engine::presets::PlanTarget {
+                pid: 7,
+                name: String::from("discord.exe"),
+                start_time: 1,
+            }],
+            power_plan: Some(String::from(crate::engine::presets::HIGH_PERFORMANCE_GUID)),
+            stop_docker: true,
+            stop_wsl: false,
+        };
+        let lines = preview_lines(&plan);
+        assert_eq!(lines[0], "Preset Juego (120 min): nada se aplica todavía.");
+        assert!(lines[1].contains("discord.exe (PID 7)"));
+        assert!(lines[2].contains("Plan de energía: Alto rendimiento"));
+        assert!(lines[3].contains("Docker") && !lines[3].contains("WSL"));
+    }
+
+    #[test]
+    fn preview_lines_survive_an_empty_proposal() {
+        let plan = crate::engine::presets::SessionPlan {
+            preset: Preset::Light,
+            minutes: 30,
+            efficiency: Vec::new(),
+            power_plan: None,
+            stop_docker: false,
+            stop_wsl: false,
+        };
+        let lines = preview_lines(&plan);
+        assert!(lines[1].contains("no hay candidatos"));
+        assert_eq!(lines.len(), 3);
     }
 
     #[test]

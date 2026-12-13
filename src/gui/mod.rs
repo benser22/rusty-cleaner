@@ -137,6 +137,11 @@ fn load_icon() -> egui::IconData {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The Rendimiento sampler rests only while the window is minimized.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.resources
+            .paused
+            .store(minimized, std::sync::atomic::Ordering::Relaxed);
         self.poll_messages(ctx);
         self.refresh_bin_status(ctx);
         views::titlebar::title_bar(self, ctx);
@@ -161,5 +166,6 @@ impl eframe::App for App {
         views::resources::group_detail_dialog(self, ctx);
         views::resources::restore_dialog(self, ctx);
         views::resources::close_dialog(self, ctx);
+        views::resources::stop_dialog(self, ctx);
     }
 }

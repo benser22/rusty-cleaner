@@ -99,6 +99,19 @@ fn main() {
                 ));
             }
             rusty_cleaner::cli::args::ResourcesAction::Session { action } => match action {
+                rusty_cleaner::cli::args::SessionAction::Preview {
+                    preset,
+                    minutes,
+                    json,
+                } => {
+                    std::process::exit(commands::resources::run_session_preview(
+                        &commands::resources::SessionPreviewOptions {
+                            preset,
+                            minutes,
+                            json,
+                        },
+                    ));
+                }
                 rusty_cleaner::cli::args::SessionAction::List { json } => {
                     std::process::exit(commands::resources::run_session_list(
                         &commands::resources::SessionListOptions { json },
