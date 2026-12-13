@@ -44,6 +44,13 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Estado").strong());
             ui.add_space(2.0);
+            if app.elevated {
+                widgets::hint(
+                    ui,
+                    "Modo administrador: esta pestaña es de solo lectura. Abre la app sin elevar para actuar.",
+                );
+                ui.add_space(8.0);
+            }
             estado_panel(ui, &live);
             ui.add_space(12.0);
             recommendations(app, &live, ui);
@@ -414,7 +421,7 @@ fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
                                 ui,
                                 &format!("Detener {}…", target.label()),
                                 egui::vec2(140.0, 22.0),
-                                !app.busy,
+                                app.resources_can_act(),
                             ) {
                                 app.resources_stop_confirm = Some(*target);
                             }
@@ -424,7 +431,7 @@ fn recommendations(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) {
                                 ui,
                                 "Cerrar app…",
                                 egui::vec2(110.0, 22.0),
-                                !app.busy,
+                                app.resources_can_act(),
                             ) {
                                 app.resources_close_confirm = Some(ClosePrompt {
                                     name: name.clone(),
@@ -461,7 +468,12 @@ fn sessions_and_history(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) 
         for session in &live.sessions {
             ui.horizontal(|ui| {
                 ui.label(format!("• {} — {}", session.session_id, session.started_at));
-                if widgets::button98(ui, "Restaurar…", egui::vec2(100.0, 22.0), !app.busy) {
+                if widgets::button98(
+                    ui,
+                    "Restaurar…",
+                    egui::vec2(100.0, 22.0),
+                    app.resources_can_act(),
+                ) {
                     app.resources_restore_confirm = Some(session.session_id.clone());
                 }
             });
@@ -488,12 +500,32 @@ fn sessions_and_history(app: &mut App, live: &ResourcesLive, ui: &mut egui::Ui) 
         }
     }
     if !live.audit.is_empty() {
-        ui.label("Últimas acciones:");
+        ui.horizontal(|ui| {
+            ui.label("Últimas acciones (7 días):");
+            let label = if app.resources_clear_armed {
+                "¿Seguro? Borrar"
+            } else {
+                "Borrar historial"
+            };
+            if widgets::button98(ui, label, egui::vec2(140.0, 20.0), !app.busy) {
+                if app.resources_clear_armed {
+                    app.clear_resources_history();
+                } else {
+                    app.resources_clear_armed = true;
+                }
+            }
+        });
         for entry in &live.audit {
             ui.horizontal(|ui| {
                 ui.label(history_line(entry));
                 if reopenable(entry)
-                    && widgets::button98(ui, "Reabrir…", egui::vec2(90.0, 20.0), !app.busy)
+                    && !is_running(live, &entry.name)
+                    && widgets::button98(
+                        ui,
+                        "Reabrir…",
+                        egui::vec2(90.0, 20.0),
+                        app.resources_can_act(),
+                    )
                 {
                     app.reopen_app(&entry.name, &entry.exe);
                 }
@@ -747,14 +779,22 @@ fn close_result_label(result: crate::domain::audit::CloseResult) -> &'static str
     }
 }
 
-/// An app can be reopened when the close left nothing running and the
-/// audit trail kept the executable path.
+/// An app can be reopened when the close really ended its process, the
+/// audit trail kept the executable path and nothing with that name runs
+/// now (reopening would start a second copy). A tray-only close left the
+/// process alive, so there is nothing to reopen.
 fn reopenable(entry: &crate::domain::audit::AuditEntry) -> bool {
-    matches!(
-        entry.result,
-        crate::domain::audit::CloseResult::Closed
-            | crate::domain::audit::CloseResult::MinimizedToTray
-    ) && !entry.exe.trim().is_empty()
+    entry.result == crate::domain::audit::CloseResult::Closed && !entry.exe.trim().is_empty()
+}
+
+/// True when a process with this name is running in the last snapshot.
+fn is_running(live: &ResourcesLive, name: &str) -> bool {
+    live.snapshot.as_ref().is_some_and(|snapshot| {
+        snapshot
+            .processes
+            .iter()
+            .any(|process| process.name.eq_ignore_ascii_case(name))
+    })
 }
 
 /// PID to offer for a graceful close: the process with a window and the
@@ -1045,7 +1085,12 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
                     closed = true;
                 }
                 if let Some((pid, name)) = close.clone() {
-                    if widgets::button98(ui, "Cerrar app…", egui::vec2(120.0, 24.0), !app.busy) {
+                    if widgets::button98(
+                        ui,
+                        "Cerrar app…",
+                        egui::vec2(120.0, 24.0),
+                        app.resources_can_act(),
+                    ) {
                         app.resources_close_confirm = Some(ClosePrompt { name, pid });
                         app.resources_detail = None;
                     }
@@ -1055,7 +1100,7 @@ pub fn detail_dialog(app: &mut App, ctx: &egui::Context) {
                         ui,
                         &format!("Detener {}…", target.label()),
                         egui::vec2(140.0, 24.0),
-                        !app.busy,
+                        app.resources_can_act(),
                     ) {
                         app.resources_stop_confirm = Some(target);
                         app.resources_detail = None;
@@ -1251,7 +1296,12 @@ pub fn group_detail_dialog(app: &mut App, ctx: &egui::Context) {
             let close = close_candidate(&members);
             ui.horizontal(|ui| {
                 if let Some((pid, close_name)) = &close {
-                    if widgets::button98(ui, "Cerrar app…", egui::vec2(110.0, 22.0), !app.busy) {
+                    if widgets::button98(
+                        ui,
+                        "Cerrar app…",
+                        egui::vec2(110.0, 22.0),
+                        app.resources_can_act(),
+                    ) {
                         app.resources_close_confirm = Some(ClosePrompt {
                             name: close_name.clone(),
                             pid: *pid,
@@ -1316,7 +1366,8 @@ mod tests {
         };
         use crate::domain::audit::CloseResult::*;
         assert!(reopenable(&entry(Closed, r"C:\Apps\slack.exe")));
-        assert!(reopenable(&entry(MinimizedToTray, r"C:\Apps\slack.exe")));
+        // The process kept running in the tray: nothing was closed.
+        assert!(!reopenable(&entry(MinimizedToTray, r"C:\Apps\slack.exe")));
         assert!(!reopenable(&entry(Closed, "   ")));
         assert!(!reopenable(&entry(Denied, r"C:\Apps\slack.exe")));
         assert!(!reopenable(&entry(Failed, r"C:\Apps\slack.exe")));

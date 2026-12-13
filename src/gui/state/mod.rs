@@ -336,6 +336,8 @@ pub struct App {
     pub resources_close_confirm: Option<ClosePrompt>,
     /// WSL2/Docker stop awaiting confirmation in the Rendimiento tab.
     pub resources_stop_confirm: Option<StopTarget>,
+    /// First click of «Borrar historial»; the second one deletes.
+    pub resources_clear_armed: bool,
     /// Text being typed for a new exclusion in the Rendimiento tab.
     pub resources_exclusion_input: String,
     /// One-shot guard: the sampler thread starts on the first visit.
@@ -439,6 +441,7 @@ impl App {
             resources_restore_confirm: None,
             resources_close_confirm: None,
             resources_stop_confirm: None,
+            resources_clear_armed: false,
             resources_exclusion_input: String::new(),
         }
     }
@@ -456,11 +459,48 @@ impl App {
 
     /// Marks the tab as inactive so the sampler slows to 5 s.
     pub fn leave_resources(&mut self) {
+        self.resources_clear_armed = false;
         if self.resources_sampler_started {
             self.resources
                 .active
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Deletes the action history file (the second click of «Borrar
+    /// historial»). Sessions and exclusions are not touched.
+    pub fn clear_resources_history(&mut self) {
+        self.resources_clear_armed = false;
+        let result = crate::storage::audit::default_path()
+            .map_err(|error| error.to_string())
+            .and_then(|path| {
+                crate::storage::audit::clear(&path).map_err(|error| error.to_string())
+            });
+        self.status = match result {
+            Ok(()) => {
+                self.resources.request_reload();
+                String::from("Historial de acciones borrado.")
+            }
+            Err(error) => format!("No se pudo borrar el historial: {error}"),
+        };
+    }
+
+    /// Plan S9: with the app elevated (`--admin`) the Rendimiento tab only
+    /// reads. An action started from an elevated process could reach
+    /// processes the normal user cannot touch, and anything it launches
+    /// would run elevated too.
+    pub fn resources_can_act(&self) -> bool {
+        !self.busy && !self.elevated
+    }
+
+    /// Entry-point guard for every action of the tab. Returns true (and
+    /// says why in the status bar) when the action must not run.
+    fn resources_read_only(&mut self) -> bool {
+        if self.elevated {
+            self.status =
+                String::from("Modo administrador: la pestaña Rendimiento es de solo lectura.");
+        }
+        self.elevated
     }
 
     /// Restores one stored session in a worker thread: the engine replays
@@ -470,6 +510,9 @@ impl App {
         use crate::ports::actions::{WindowsPowerPlanControl, WindowsProcessControl};
 
         self.resources_restore_confirm = None;
+        if self.resources_read_only() {
+            return;
+        }
         self.busy = true;
         self.status = format!("Restaurando la sesión {session_id}…");
         let (tx, rx) = mpsc::channel();
@@ -533,6 +576,9 @@ impl App {
         };
 
         self.resources_close_confirm = None;
+        if self.resources_read_only() {
+            return;
+        }
         self.busy = true;
         self.status = format!("Pidiendo a {} que se cierre…", prompt.name);
         let (tx, rx) = mpsc::channel();
@@ -598,6 +644,9 @@ impl App {
         use crate::ports::actions::{ExternalControl as _, WindowsControl};
 
         self.resources_stop_confirm = None;
+        if self.resources_read_only() {
+            return;
+        }
         self.busy = true;
         self.status = format!("Deteniendo {}…", target.label());
         let (tx, rx) = mpsc::channel();
@@ -643,6 +692,9 @@ impl App {
     /// audit trail. Launching is immediate; the outcome goes to the
     /// status bar (nothing else is restored).
     pub fn reopen_app(&mut self, name: &str, exe: &str) {
+        if self.resources_read_only() {
+            return;
+        }
         match crate::ports::actions::spawn_detached(exe) {
             Ok(()) => self.status = format!("Reabriendo {name}…"),
             Err(error) => self.status = format!("{name}: {error}"),

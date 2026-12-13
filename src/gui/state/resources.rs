@@ -29,6 +29,10 @@ const HISTORY_CAP: usize = 120;
 /// How many audit entries the read-only history panel shows.
 const HISTORY_LIMIT: usize = 10;
 
+/// The history panel hides entries older than this many days. They stay on
+/// disk until the retention window of the file ends or the user clears it.
+const PANEL_DAYS: i64 = 7;
+
 /// One reversible change inside a session summary (read-only panel).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChangeSummary {
@@ -115,11 +119,17 @@ fn load_sessions() -> (Vec<SessionSummary>, Option<String>) {
         .unwrap_or_default()
 }
 
-/// Newest audit entries for the read-only panel; a missing file is empty.
+/// Newest audit entries for the history panel, without the ones older than
+/// `PANEL_DAYS`; a missing file is empty.
 fn load_audit() -> Vec<AuditEntry> {
+    let now = chrono::Utc::now();
     crate::storage::audit::default_path()
-        .map(|path| crate::storage::audit::load_recent(&path, HISTORY_LIMIT))
+        .map(|path| crate::storage::audit::load_recent(&path, HISTORY_LIMIT * 5))
         .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| !crate::storage::audit::is_older_than(entry, PANEL_DAYS, now))
+        .take(HISTORY_LIMIT)
+        .collect()
 }
 
 /// Everything the view needs for one frame.
@@ -146,7 +156,7 @@ pub struct ResourcesLive {
 
 /// Shared between the sampler thread and the paint thread.
 pub struct ResourcesShared {
-    live: Mutex<ResourcesLive>,
+    live: Mutex<Arc<ResourcesLive>>,
     /// True while the Rendimiento tab is on screen.
     pub active: AtomicBool,
     /// True while the window is minimized: the sampler rests. With any
@@ -168,7 +178,7 @@ impl Default for ResourcesShared {
 impl ResourcesShared {
     pub fn new() -> Self {
         ResourcesShared {
-            live: Mutex::new(ResourcesLive::default()),
+            live: Mutex::new(Arc::new(ResourcesLive::default())),
             active: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -181,16 +191,19 @@ impl ResourcesShared {
         self.reload.store(true, Ordering::Relaxed);
     }
 
-    pub fn read(&self) -> ResourcesLive {
+    /// Shares the last published state. Cloning the `Arc` costs one atomic
+    /// increment; the view reads it several times per frame (dialogs
+    /// included), so it must never copy the snapshot.
+    pub fn read(&self) -> Arc<ResourcesLive> {
         self.live
             .lock()
-            .map(|live| live.clone())
+            .map(|live| Arc::clone(&live))
             .unwrap_or_default()
     }
 
     fn write(&self, live: ResourcesLive) {
         if let Ok(mut slot) = self.live.lock() {
-            *slot = live;
+            *slot = Arc::new(live);
         }
     }
 }
@@ -218,6 +231,10 @@ fn sampler_loop(shared: &Arc<ResourcesShared>) {
     let mut sessions: Vec<SessionSummary> = Vec::new();
     let mut audit: Vec<AuditEntry> = Vec::new();
     let mut interrupted: Option<String> = None;
+    // Old entries leave the audit file at every start (best effort).
+    if let Ok(path) = crate::storage::audit::default_path() {
+        let _ = crate::storage::audit::prune(&path, chrono::Utc::now());
+    }
     let mut probe = match WindowsProbe::new() {
         Ok(probe) => probe,
         Err(_) => {
