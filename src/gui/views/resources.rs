@@ -722,7 +722,7 @@ pub fn restore_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn session_change_label(kind: &str) -> &'static str {
+pub(crate) fn session_change_label(kind: &str) -> &'static str {
     match kind {
         "efficiency_mode" => "modo eficiencia",
         "low_priority" => "prioridad baja",

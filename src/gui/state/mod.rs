@@ -112,6 +112,8 @@ pub enum Msg {
         ok: bool,
         message: String,
     },
+    /// Returning the power plan before exiting finished (plan 6.6).
+    ExitRestoreDone { error: Option<String> },
 }
 
 /// What the confirm dialog will actually do.
@@ -342,6 +344,95 @@ pub struct App {
     pub resources_exclusion_input: String,
     /// One-shot guard: the sampler thread starts on the first visit.
     pub resources_sampler_started: bool,
+    /// Exit notice open: a close with a pending session (plan 6.6).
+    pub exit_notice: Option<ExitNotice>,
+    /// Set once the user accepted the exit: the next close goes through.
+    pub exit_allowed: bool,
+    /// A worker is returning the power plan before closing.
+    pub exit_pending: bool,
+    /// Why the power plan could not be returned on exit.
+    pub exit_error: Option<String>,
+}
+
+/// One stored change listed by the exit notice. `kind` is the token the
+/// view maps to its Spanish label, so there is a single wording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitChange {
+    pub pid: Option<u32>,
+    pub name: String,
+    pub kind: &'static str,
+}
+
+/// What a close would leave applied (plan section 6.6): only the power
+/// plan returns on exit; process adjustments expire with their process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitNotice {
+    pub changes: Vec<ExitChange>,
+    pub power_plan: bool,
+    pub processes: usize,
+    pub sessions: usize,
+}
+
+/// Builds the exit notice from the pending manifests. `None` when nothing
+/// is stored: closing without a session never asks anything.
+pub fn exit_notice(manifests: &[crate::domain::session::SessionManifest]) -> Option<ExitNotice> {
+    use crate::domain::session::SessionChange;
+
+    let mut notice = ExitNotice {
+        sessions: manifests.len(),
+        ..ExitNotice::default()
+    };
+    for manifest in manifests {
+        for change in &manifest.changes {
+            notice.changes.push(ExitChange {
+                pid: change.pid(),
+                name: change
+                    .process()
+                    .map(|adjust| adjust.name.clone())
+                    .unwrap_or_default(),
+                kind: change.kind(),
+            });
+            match change {
+                SessionChange::PowerPlan(_) => notice.power_plan = true,
+                SessionChange::EfficiencyMode(_) | SessionChange::LowPriority(_) => {
+                    notice.processes += 1;
+                }
+            }
+        }
+    }
+    (!notice.changes.is_empty()).then_some(notice)
+}
+
+/// Returns the power plan of every stored session to the previous one
+/// (plan section 6.6). Process adjustments are not touched: they expire
+/// with their process. Oldest manifest first, so the plan from before the
+/// first session ends up active. On failure the manifest stays on disk
+/// for a retry and the reason is returned.
+pub fn restore_power_on_exit(
+    dir: &std::path::Path,
+    power: &dyn crate::ports::actions::PowerPlanControl,
+) -> Result<(), String> {
+    for (path, manifest) in crate::storage::sessions::load_all(dir).into_iter().rev() {
+        if !manifest.has_power_plan() {
+            continue;
+        }
+        let report = crate::engine::session::restore_power(power, &manifest);
+        let reason = report
+            .changes
+            .iter()
+            .find_map(|change| match &change.status {
+                crate::engine::session::ChangeStatus::Failed(reason) => Some(reason.clone()),
+                _ => None,
+            });
+        if let Some(reason) = reason {
+            return Err(format!(
+                "no se pudo devolver el plan de energía: {reason}. La sesión queda guardada para reintentarlo."
+            ));
+        }
+        crate::storage::sessions::drop_power_changes(dir, &path, &manifest)
+            .map_err(|error| format!("no se pudo actualizar {}: {error}", path.display()))?;
+    }
+    Ok(())
 }
 
 impl App {
@@ -443,6 +534,10 @@ impl App {
             resources_stop_confirm: None,
             resources_clear_armed: false,
             resources_exclusion_input: String::new(),
+            exit_notice: None,
+            exit_allowed: false,
+            exit_pending: false,
+            exit_error: None,
         }
     }
 
@@ -564,6 +659,72 @@ impl App {
             ctx.request_repaint();
         });
         self.receiver = Some(rx);
+    }
+
+    /// Handles a window close request (plan section 6.6): with changes
+    /// still stored, the close is canceled and a notice lists what would
+    /// stay applied. Without a pending session it closes without asking.
+    pub fn handle_exit_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.exit_allowed {
+            return;
+        }
+        if self.exit_notice.is_some() {
+            // The notice is already open: keep the window alive.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        if let Ok(dir) = crate::storage::sessions::default_dir() {
+            if let Some(notice) = exit_notice(&crate::storage::sessions::pending(&dir)) {
+                self.exit_error = None;
+                self.exit_notice = Some(notice);
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                return;
+            }
+        }
+        self.exit_allowed = true;
+    }
+
+    /// «Salir» from the notice: returns the power plan of every pending
+    /// manifest, drops those changes from the files and closes. Process
+    /// adjustments are left alone because they expire with their process.
+    /// The restore runs in a worker (`powercfg` launches a process); on
+    /// failure the notice stays open with the reason: nothing is hidden.
+    pub fn confirm_exit(&mut self, ctx: &egui::Context) {
+        if self.elevated {
+            // S9: an elevated window never acts; close without touching.
+            self.exit_notice = None;
+            self.exit_allowed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.exit_pending || self.busy {
+            return;
+        }
+        self.exit_pending = true;
+        self.exit_error = None;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::storage::sessions::default_dir()
+                .map_err(|error| format!("no se pudo leer la carpeta de sesiones: {error}"))
+                .and_then(|dir| {
+                    restore_power_on_exit(&dir, &crate::ports::actions::WindowsPowerPlanControl)
+                });
+            let _ = tx.send(Msg::ExitRestoreDone {
+                error: result.err(),
+            });
+            ctx.request_repaint();
+        });
+        self.receiver = Some(rx);
+    }
+
+    /// «Cancelar» from the notice: the session stays as it is.
+    pub fn cancel_exit(&mut self) {
+        if self.exit_pending {
+            return;
+        }
+        self.exit_notice = None;
+        self.exit_error = None;
     }
 
     /// Asks one app to close gracefully (A2) in a worker thread. The port
@@ -1623,7 +1784,8 @@ impl App {
                     | Msg::AnalysisClean { .. }
                     | Msg::SessionRestored { .. }
                     | Msg::AppCloseDone { .. }
-                    | Msg::ServiceStopDone { .. }),
+                    | Msg::ServiceStopDone { .. }
+                    | Msg::ExitRestoreDone { .. }),
                 ) => {
                     terminal = Some(msg);
                     break;
@@ -1968,6 +2130,20 @@ impl App {
                     format!("{}: no se detuvo. {message}", target.label())
                 };
             }
+            Some(Msg::ExitRestoreDone { error }) => {
+                self.receiver = None;
+                self.exit_pending = false;
+                match error {
+                    // The notice stays open with the reason: nothing is hidden.
+                    Some(error) => self.exit_error = Some(error),
+                    None => {
+                        self.exit_notice = None;
+                        self.exit_error = None;
+                        self.exit_allowed = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
             None => {}
         }
 
@@ -2070,3 +2246,170 @@ impl App {
 
 /// Exposes the `egui` type to the `App` methods in `views`.
 pub type Ctx = egui::Context;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::session::{
+        OnAppExit, PowerPlanAdjust, ProcessAdjust, SessionChange, SessionManifest, ThrottlingState,
+        BELOW_NORMAL_PRIORITY_CLASS, SCHEMA_VERSION,
+    };
+    use crate::ports::actions::{ActionError, PowerPlanControl, PowerPlanInfo};
+    use std::cell::RefCell;
+
+    const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+    const SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+
+    struct FakePower {
+        active: RefCell<String>,
+        plans: Vec<&'static str>,
+        sets: std::cell::Cell<usize>,
+    }
+
+    impl FakePower {
+        fn new(active: &str, plans: &[&'static str]) -> Self {
+            Self {
+                active: RefCell::new(active.into()),
+                plans: plans.to_vec(),
+                sets: std::cell::Cell::new(0),
+            }
+        }
+
+        fn info(guid: &str) -> PowerPlanInfo {
+            PowerPlanInfo {
+                guid: guid.into(),
+                name: String::new(),
+                active: false,
+            }
+        }
+    }
+
+    impl PowerPlanControl for FakePower {
+        fn active_plan(&self) -> Result<PowerPlanInfo, ActionError> {
+            Ok(Self::info(&self.active.borrow()))
+        }
+
+        fn list_plans(&self) -> Result<Vec<PowerPlanInfo>, ActionError> {
+            Ok(self.plans.iter().map(|guid| Self::info(guid)).collect())
+        }
+
+        fn set_active(&self, guid: &str) -> Result<(), ActionError> {
+            *self.active.borrow_mut() = guid.into();
+            self.sets.set(self.sets.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn manifest(id: &str, changes: Vec<SessionChange>) -> SessionManifest {
+        SessionManifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: id.into(),
+            preset: String::from("custom"),
+            started_at: String::from("2026-12-14T10:14:03-03:00"),
+            expires_at: None,
+            changes,
+        }
+    }
+
+    fn power_change(previous: &str, applied: &str) -> SessionChange {
+        SessionChange::PowerPlan(PowerPlanAdjust {
+            previous: previous.into(),
+            applied: applied.into(),
+            on_app_exit: OnAppExit::Restore,
+        })
+    }
+
+    fn process_change(pid: u32) -> SessionChange {
+        SessionChange::EfficiencyMode(ProcessAdjust {
+            pid,
+            name: String::from("chrome.exe"),
+            exe: String::from(r"C:\apps\chrome.exe"),
+            start_time: 1_000 + pid as u64,
+            previous_priority: 32,
+            applied_priority: BELOW_NORMAL_PRIORITY_CLASS,
+            previous_throttling: ThrottlingState {
+                control: 0,
+                state: 0,
+            },
+            applied_throttling: ThrottlingState {
+                control: 1,
+                state: 1,
+            },
+            on_app_exit: OnAppExit::ExpiresWithProcess,
+        })
+    }
+
+    #[test]
+    fn exit_restores_the_plan_and_keeps_the_process_change() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stored = manifest(
+            "20261214-101403-aaaa",
+            vec![power_change(BALANCED, HIGH_PERF), process_change(10)],
+        );
+        let path = crate::storage::sessions::save(tmp.path(), &stored).unwrap();
+        let power = FakePower::new(HIGH_PERF, &[BALANCED, HIGH_PERF]);
+
+        restore_power_on_exit(tmp.path(), &power).unwrap();
+
+        assert_eq!(*power.active.borrow(), BALANCED);
+        assert_eq!(power.sets.get(), 1);
+        let kept = crate::storage::sessions::load(&path).unwrap();
+        assert_eq!(kept.changes.len(), 1);
+        assert!(kept.has_pid(10));
+    }
+
+    #[test]
+    fn a_power_only_manifest_leaves_disk_after_the_restore() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stored = manifest(
+            "20261214-101500-bbbb",
+            vec![power_change(BALANCED, HIGH_PERF)],
+        );
+        let path = crate::storage::sessions::save(tmp.path(), &stored).unwrap();
+        let power = FakePower::new(HIGH_PERF, &[BALANCED, HIGH_PERF]);
+
+        restore_power_on_exit(tmp.path(), &power).unwrap();
+
+        assert_eq!(*power.active.borrow(), BALANCED);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_manifest_and_names_the_reason() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // The previous plan is gone: restoring must not invent one.
+        let stored = manifest("20261214-101600-cccc", vec![power_change(SAVER, HIGH_PERF)]);
+        let path = crate::storage::sessions::save(tmp.path(), &stored).unwrap();
+        let power = FakePower::new(HIGH_PERF, &[BALANCED, HIGH_PERF]);
+
+        let error = restore_power_on_exit(tmp.path(), &power).unwrap_err();
+
+        assert!(error.contains("no se pudo devolver el plan de energía"));
+        assert_eq!(*power.active.borrow(), HIGH_PERF);
+        assert_eq!(power.sets.get(), 0);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn the_oldest_previous_plan_ends_up_active() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Older session: Balanced -> High performance. Newer: High -> Saver.
+        let older = manifest(
+            "20261214-100000-aaaa",
+            vec![power_change(BALANCED, HIGH_PERF)],
+        );
+        let newer = manifest("20261214-110000-bbbb", vec![power_change(HIGH_PERF, SAVER)]);
+        crate::storage::sessions::save(tmp.path(), &older).unwrap();
+        crate::storage::sessions::save(tmp.path(), &newer).unwrap();
+        let power = FakePower::new(SAVER, &[BALANCED, HIGH_PERF, SAVER]);
+
+        restore_power_on_exit(tmp.path(), &power).unwrap();
+
+        assert_eq!(*power.active.borrow(), BALANCED);
+        assert_eq!(power.sets.get(), 2);
+        assert!(crate::storage::sessions::load_all(tmp.path())
+            .iter()
+            .all(|(_, manifest)| !manifest.has_power_plan()));
+    }
+}

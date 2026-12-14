@@ -137,6 +137,8 @@ fn load_icon() -> egui::IconData {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A close with a pending session asks first (plan section 6.6).
+        self.handle_exit_request(ctx);
         // The Rendimiento sampler rests only while the window is minimized.
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.resources
@@ -167,5 +169,6 @@ impl eframe::App for App {
         views::resources::restore_dialog(self, ctx);
         views::resources::close_dialog(self, ctx);
         views::resources::stop_dialog(self, ctx);
+        views::exit::dialog(self, ctx);
     }
 }

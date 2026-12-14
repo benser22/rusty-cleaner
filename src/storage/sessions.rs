@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::domain::session::{SessionManifest, SCHEMA_VERSION};
+use crate::domain::session::{SessionChange, SessionManifest, SCHEMA_VERSION};
 use crate::ports::fs::replace_atomic;
 
 #[derive(Debug, thiserror::Error)]
@@ -163,6 +163,26 @@ pub fn remove(path: &Path) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// Drops the power-plan changes once they were restored at exit (plan
+/// section 6.6). The file keeps whatever else is stored; it leaves disk
+/// when nothing remains. A failed restore never calls this, so the
+/// manifest stays for the next attempt.
+pub fn drop_power_changes(
+    dir: &Path,
+    path: &Path,
+    manifest: &SessionManifest,
+) -> Result<(), SessionError> {
+    let mut remaining = manifest.clone();
+    remaining
+        .changes
+        .retain(|change| !matches!(change, SessionChange::PowerPlan(_)));
+    if remaining.changes.is_empty() {
+        remove(path)
+    } else {
+        save(dir, &remaining).map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +309,39 @@ mod tests {
         let found = for_power_plan(tmp.path()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1.session_id, "20261209-101403-aaaa");
+    }
+
+    #[test]
+    fn drop_power_changes_keeps_the_process_entries_and_removes_only_power_manifests() {
+        use crate::domain::session::{OnAppExit, PowerPlanAdjust};
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let mut mixed = manifest("20261209-101403-aaaa", 10);
+        mixed
+            .changes
+            .push(SessionChange::PowerPlan(PowerPlanAdjust {
+                previous: "381b4222-f694-41f0-9685-ff5bb260df2e".into(),
+                applied: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into(),
+                on_app_exit: OnAppExit::Restore,
+            }));
+        let mut power_only = manifest("20261209-101500-bbbb", 20);
+        power_only.changes = vec![SessionChange::PowerPlan(PowerPlanAdjust {
+            previous: "381b4222-f694-41f0-9685-ff5bb260df2e".into(),
+            applied: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into(),
+            on_app_exit: OnAppExit::Restore,
+        })];
+
+        let mixed_path = save(tmp.path(), &mixed).unwrap();
+        let power_path = save(tmp.path(), &power_only).unwrap();
+
+        drop_power_changes(tmp.path(), &mixed_path, &mixed).unwrap();
+        let kept = load(&mixed_path).unwrap();
+        assert_eq!(kept.changes.len(), 1);
+        assert!(matches!(kept.changes[0], SessionChange::EfficiencyMode(_)));
+
+        drop_power_changes(tmp.path(), &power_path, &power_only).unwrap();
+        assert!(!power_path.exists());
+        assert!(mixed_path.exists());
     }
 
     #[test]

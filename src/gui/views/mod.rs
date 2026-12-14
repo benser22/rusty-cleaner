@@ -6,6 +6,7 @@ pub mod about;
 pub mod analysis;
 pub mod apps;
 pub mod confirm;
+pub mod exit;
 pub mod resources;
 pub mod scan;
 pub mod titlebar;

@@ -228,6 +228,22 @@ pub fn restore(
     report
 }
 
+/// Restores only the power-plan changes (plan section 6.6): when the app
+/// exits, process adjustments stay until their process ends, so they are
+/// neither touched nor reported here. Returns an empty report when the
+/// manifest has no power change.
+pub fn restore_power(power: &dyn PowerPlanControl, manifest: &SessionManifest) -> RestoreReport {
+    let mut report = RestoreReport::default();
+    for change in manifest.changes.iter().rev() {
+        if let SessionChange::PowerPlan(adjust) = change {
+            if adjust.on_app_exit == OnAppExit::Restore {
+                report.changes.push(restore_power_plan(power, adjust));
+            }
+        }
+    }
+    report
+}
+
 fn restore_change(
     control: &dyn ProcessControl,
     power: &dyn PowerPlanControl,
@@ -699,6 +715,39 @@ mod tests {
         assert_eq!(report.restored(), 2);
         assert_eq!(report.changes[0].pid, Some(10));
         assert_eq!(report.changes[1].name, "Plan de energía");
+    }
+
+    #[test]
+    fn exiting_restores_only_the_power_plan() {
+        let control = FakeControl::new(&[(10, applied())]);
+        let power = FakePowerPlanControl::new(HIGH_PERF, &[BALANCED, HIGH_PERF]);
+        let manifest = manifest(vec![
+            power_change(BALANCED, HIGH_PERF),
+            SessionChange::EfficiencyMode(adjust(10, 32, BELOW_NORMAL_PRIORITY_CLASS)),
+        ]);
+        let report = restore_power(&power, &manifest);
+        assert_eq!(report.restored(), 1);
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].pid, None);
+        assert_eq!(*power.active.borrow(), BALANCED);
+        // The process adjustment stays: it expires with its process.
+        assert!(control.restored.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_manifest_without_a_power_change_restores_nothing_on_exit() {
+        let power = FakePowerPlanControl::new(HIGH_PERF, &[BALANCED, HIGH_PERF]);
+        let report = restore_power(
+            &power,
+            &manifest(vec![SessionChange::EfficiencyMode(adjust(
+                10,
+                32,
+                BELOW_NORMAL_PRIORITY_CLASS,
+            ))]),
+        );
+        assert!(report.changes.is_empty());
+        assert_eq!(*power.active.borrow(), HIGH_PERF);
+        assert_eq!(power.set_calls.get(), 0);
     }
 
     #[test]
